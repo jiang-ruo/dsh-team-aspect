@@ -9,8 +9,13 @@
 //   gate.ts        工具调用闸门（tools/pre-execute）
 //   client/        浏览器端（Step 8 起填充）
 //
-// Step 1 只验证骨架：插件能装进 profile、能启动、能打一条日志。
-export const name = 'dsh-team-aspect';
+// Step 2 状态：闸门已接入，规则是写死的测试规则（见 gate.ts）。
+import { LOG_PREFIX, PLUGIN_NAME } from "./constants.js";
+import { registerGate } from "./gate.js";
+export const name = PLUGIN_NAME;
+/** 需要 tools 服务就绪后再装监听器。 */
+export const inject = ['tools'];
 export function apply(ctx) {
-    ctx.logger.info('dsh-team-aspect: host applied (step 1 skeleton)');
+    registerGate(ctx);
+    ctx.logger.info(`${LOG_PREFIX} host applied (step 2 gate)`);
 }

@@ -9,17 +9,21 @@
 //   gate.ts        工具调用闸门（tools/pre-execute）
 //   client/        浏览器端（Step 8 起填充）
 //
-// Step 1 只验证骨架：插件能装进 profile、能启动、能打一条日志。
+// Step 2 状态：闸门已接入，规则是写死的测试规则（见 gate.ts）。
 
-export const name = 'dsh-team-aspect';
+import { LOG_PREFIX, PLUGIN_NAME } from './constants.ts';
+import { registerGate } from './gate.ts';
+import type { GateContext } from './gate.ts';
 
-/** Step 1 只用到 logger；后续按需扩展为真实的 cordis 服务类型。 */
-export interface HostContext {
-  logger: {
-    info(message: string): void;
-  };
-}
+export const name = PLUGIN_NAME;
+
+/** 需要 tools 服务就绪后再装监听器。 */
+export const inject = ['tools'];
+
+/** Step 2 只用到 logger 与事件注册；后续按需扩展为真实的 cordis 服务类型。 */
+export type HostContext = GateContext;
 
 export function apply(ctx: HostContext): void {
-  ctx.logger.info('dsh-team-aspect: host applied (step 1 skeleton)');
+  registerGate(ctx);
+  ctx.logger.info(`${LOG_PREFIX} host applied (step 2 gate)`);
 }

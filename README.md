@@ -24,6 +24,7 @@ package.json         清单：host / client 双入口、bundle patch、engines.d
 cordis.patch.yml     profile 插件名单插入行
 tsconfig.json        类型检查（noEmit）
 tsconfig.build.json  构建（tsc 输出到 dist/）
+src/constants.ts     跨模块复用的字面量（插件名、日志前缀）
 src/index.ts         宿主入口（只做装配）
 src/client/index.ts  浏览器入口（当前为空壳）
 test/                node:test 测试（TS 直接跑，Node 原生类型剥离）
