@@ -57,6 +57,8 @@ export interface JudgeInputSnapshot {
   cwd: string;
   agentId: string;
   agentKind: 'root' | 'subagent';
+  /** 子 agent 的显示名（`subagent/descriptor` 的 label）。 */
+  agentLabel?: string;
   delegationDepth?: number;
   parentSession?: string;
   turn?: number;
@@ -71,6 +73,27 @@ export interface JudgeInputSnapshot {
   priorToolCalls: PriorToolCall[];
   /** 即将执行的这次调用。 */
   call: { name: string; arguments: string };
+}
+
+/**
+ * 读子 agent 的显示名。
+ * 来源：子会话日志里的 `subagent/descriptor`（其 label 来自 subagent 工具的 description；
+ * AgentTeams 成员会写成 `agent-teams:<teamId>:<memberName>`）。
+ */
+export async function readAgentLabel(agent: AgentLike | undefined): Promise<string | undefined> {
+  const session = agent?.session;
+  if (!session?.readEvents) return undefined;
+  try {
+    const events = await session.readEvents();
+    for (const event of events) {
+      if (event.type !== 'subagent/descriptor') continue;
+      const label = asRecord(event.data)?.label;
+      if (typeof label === 'string' && label.trim()) return label.trim();
+    }
+  } catch {
+    return undefined;
+  }
+  return undefined;
 }
 
 /** 截断并标注省略量，便于日志里一眼看出被截了。 */
@@ -141,10 +164,16 @@ export async function collectSnapshot(
   const reply: string[] = [];
   const priorToolCalls: PriorToolCall[] = [];
   const outcomeByCallId = new Map<string, 'ok' | 'error'>();
+  let agentLabel: string | undefined;
 
   for (const event of events) {
     const data = asRecord(event.data);
     if (!data) continue;
+
+    if (event.type === 'subagent/descriptor') {
+      if (typeof data.label === 'string' && data.label.trim()) agentLabel = data.label.trim();
+      continue;
+    }
 
     if (event.type === 'user/message') {
       const source = asRecord(data.source);
@@ -199,6 +228,7 @@ export async function collectSnapshot(
     cwd: typeof header.cwd === 'string' ? header.cwd : '',
     agentId: typeof agent.id === 'string' ? agent.id : String(agent.id ?? ''),
     agentKind: header.origin === 'subagent' ? 'subagent' : 'root',
+    ...(agentLabel ? { agentLabel } : {}),
     ...(typeof header.parentSession === 'string' ? { parentSession: header.parentSession } : {}),
     ...(turn !== undefined ? { turn } : {}),
     ...(stash?.step !== undefined ? { step: stash.step } : {}),

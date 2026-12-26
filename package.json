@@ -40,6 +40,7 @@
   ],
   "devDependencies": {
     "@types/node": "^24.7.0",
+    "@types/react": "^18.3.33",
     "typescript": "^5.9.3"
   },
   "license": "MIT"
