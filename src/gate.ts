@@ -25,6 +25,17 @@ export type PreToolDecision =
 /** 临时测试规则：Step 5 随测试规则一起删除。 */
 const STEP2_RULE = { tool: 'pwsh', marker: 'dsh-team-aspect:test-deny' } as const;
 
+/**
+ * 与上面测试规则配套的拦截器定义（Step 5 起来自用户配置）：
+ * 它既是触发条件，也是判定器要判"是否违反"的标准。
+ */
+export const STEP2_INTERCEPTOR = {
+  id: 'step2-test-gate',
+  name: '闸门连通性验证',
+  purpose: '验证审查闸门是否生效',
+  criteria: `当 pwsh 命令参数包含标记串 ${STEP2_RULE.marker} 时应拒绝`,
+} as const;
+
 /** 把 exec 的参数拍平成可做子串匹配的文本。 */
 function argumentsText(value: unknown): string {
   if (typeof value === 'string') return value;

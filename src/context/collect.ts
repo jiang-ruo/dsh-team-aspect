@@ -24,6 +24,8 @@ interface SessionEventLike {
 export interface SessionLike {
   header?: { id?: unknown; cwd?: unknown; origin?: unknown; parentSession?: unknown };
   readEvents?: () => Promise<readonly SessionEventLike[]>;
+  /** 当前请求头，用来取判定器要跟随的路由。 */
+  requestHeader?: () => { config?: { provider?: unknown; model?: unknown } } | undefined;
 }
 
 /** agent 的最小形状。 */
