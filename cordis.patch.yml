@@ -1,0 +1,5 @@
+# dsh-team-aspect bundle patch: 把插件行插入 profile 的插件名单。
+# host 半部 = exports "."，浏览器半部 = exports "./client"（由 package.json 的 dsh.client 声明）。
+- insert:
+    - id: dsh-team-aspect
+      name: 'dsh-team-aspect'
