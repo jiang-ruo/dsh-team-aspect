@@ -1,11 +1,13 @@
-// 左侧栏「审查」页：审查员列表 + 弹窗式添加。
+// 左侧栏「审查」页：看板布局——审查员在左，审查组在右。
+// 配弹窗式添加与删除确认。
 
 import { request } from './api.ts';
 import { describeTarget, describeTool } from './describe.ts';
 import { h, getReact } from './runtime.ts';
 import { EMPTY_DRAFT } from './types.ts';
-import type { Draft, Reviewer } from './types.ts';
+import type { Draft, Group, Reviewer } from './types.ts';
 import { ReviewerForm } from './ui.tsx';
+import type { ReactNode } from 'react';
 
 /** 左侧栏图标。 */
 export function SidebarIcon({ size = 16 }: { size?: number }) {
@@ -27,19 +29,73 @@ export function SidebarIcon({ size = 16 }: { size?: number }) {
   );
 }
 
-function ReviewerRow({
-  reviewer,
+/** 启用开关：列表行里统一用它，文案固定为「全局启用」。 */
+function EnableSwitch({
+  checked,
+  busy,
+  onChange,
+  title,
+}: {
+  checked: boolean;
+  busy: boolean;
+  onChange: () => void;
+  title: string;
+}) {
+  return (
+    <label className="dta-switch" title={title}>
+      <input type="checkbox" checked={checked} disabled={busy} onChange={onChange} aria-label="全局启用" />
+      <span className="dta-switch-track" aria-hidden />
+      <span>全局启用</span>
+    </label>
+  );
+}
+
+function GroupRow({
+  group,
+  count,
+  busy,
   onToggle,
   onDelete,
-  busy,
 }: {
-  reviewer: Reviewer;
+  group: Group;
+  count: number;
+  busy: boolean;
   onToggle: () => void;
   onDelete: () => void;
+}) {
+  return (
+    <div className="dta-row">
+      <div className="dta-row-main">
+        <div className="dta-row-name">{group.name}</div>
+        <div className="dta-row-sub">{count} 位审查员</div>
+      </div>
+      <EnableSwitch
+        checked={group.enabled}
+        busy={busy}
+        onChange={onToggle}
+        title="全局启用：关闭后组内审查员整体不生效"
+      />
+      <button className="dta-btn dta-btn-danger" type="button" disabled={busy} onClick={onDelete}>
+        删除
+      </button>
+    </div>
+  );
+}
+
+function ReviewerRow({
+  reviewer,
+  busy,
+  onToggle,
+  onEdit,
+  onDelete,
+}: {
+  reviewer: Reviewer;
   busy: boolean;
+  onToggle: () => void;
+  onEdit: () => void;
+  onDelete: () => void;
 }) {
   const tools = reviewer.trigger.tools.length === 0 ? '任意工具' : reviewer.trigger.tools.map(describeTool).join(' + ');
-  const args = reviewer.trigger.match ? `，参数匹配 ${reviewer.trigger.match}` : '';
   const targets = reviewer.targets.length === 0 ? '所有会话和成员' : reviewer.targets.map(describeTarget).join(' + ');
 
   return (
@@ -47,13 +103,17 @@ function ReviewerRow({
       <div className="dta-row-main">
         <div className="dta-row-name">{reviewer.name}</div>
         <div className="dta-row-sub">
-          {tools}
-          {args} · {targets}
+          {tools} · {targets}
         </div>
       </div>
-      <span className="dta-badge">{reviewer.enabled ? '启用' : '停用'}</span>
-      <button className="dta-btn" type="button" disabled={busy} onClick={onToggle}>
-        {reviewer.enabled ? '停用' : '启用'}
+      <EnableSwitch
+        checked={reviewer.enabled}
+        busy={busy}
+        onChange={onToggle}
+        title="全局启用：开启后对所有会话与成员生效"
+      />
+      <button className="dta-btn" type="button" disabled={busy} onClick={onEdit}>
+        编辑
       </button>
       <button className="dta-btn dta-btn-danger" type="button" disabled={busy} onClick={onDelete}>
         删除
@@ -62,21 +122,68 @@ function ReviewerRow({
   );
 }
 
-/** 管理页主体：审查员列表 + 弹窗式添加。 */
+/** 待删除目标：审查员与审查组共用同一个确认框。 */
+interface PendingDelete {
+  kind: 'reviewer' | 'group';
+  id: string;
+  name: string;
+}
+
+/** 看板的一列：标题 + 计数 + 右上角操作 + 可独立滚动的列表。 */
+function BoardColumn({
+  title,
+  meta,
+  actionLabel,
+  onAction,
+  children,
+}: {
+  title: string;
+  meta: string;
+  actionLabel: string;
+  onAction: () => void;
+  children: ReactNode;
+}) {
+  return (
+    <section className="dta-section dta-column">
+      <div className="dta-section-head">
+        <span className="dta-section-title">
+          {title}
+          <span className="dta-section-meta">{meta}</span>
+        </span>
+        <button className="dta-add" type="button" onClick={onAction}>
+          {actionLabel}
+        </button>
+      </div>
+      <div className="dta-column-body">{children}</div>
+    </section>
+  );
+}
+
+/** 管理页主体：看板（左审查员 / 右审查组）。 */
 export function ManagementPage() {
   const { useState, useEffect, useCallback } = getReact();
 
   const [reviewers, setReviewers] = useState<Reviewer[]>([]);
+  const [groups, setGroups] = useState<Group[]>([]);
   const [loading, setLoading] = useState(true);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [formOpen, setFormOpen] = useState(false);
+  /** 正在编辑的审查员 id；null 表示新建。 */
+  const [editingId, setEditingId] = useState<string | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
   const [formError, setFormError] = useState('');
+  /** 删除必须二次确认。 */
+  const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
+  /** 新建审查组的名称输入；null 表示未打开。 */
+  const [groupName, setGroupName] = useState<string | null>(null);
+  const [groupError, setGroupError] = useState('');
 
   const refresh = useCallback(async () => {
     try {
-      setReviewers(await request('GET'));
+      const state = await request('GET');
+      setReviewers(state.reviewers);
+      setGroups(state.groups);
       setError('');
     } catch (cause) {
       setError(String(cause instanceof Error ? cause.message : cause));
@@ -89,24 +196,31 @@ export function ManagementPage() {
     void refresh();
   }, [refresh]);
 
+  const apply = (state: { reviewers: Reviewer[]; groups: Group[] }) => {
+    setReviewers(state.reviewers);
+    setGroups(state.groups);
+  };
+
   const submit = async () => {
     setBusy(true);
     setFormError('');
     try {
-      setReviewers(
+      apply(
         await request('POST', {
           action: 'save',
+          ...(editingId ? { id: editingId } : {}),
           reviewer: {
             name: draft.name,
             purpose: draft.purpose,
             criteria: draft.criteria,
-            trigger: { tools: draft.tools, match: draft.match },
+            trigger: { tools: draft.tools },
             targets: draft.targets,
             enabled: draft.enabled,
           },
         }),
       );
       setDraft(EMPTY_DRAFT);
+      setEditingId(null);
       setFormOpen(false);
     } catch (cause) {
       setFormError(String(cause instanceof Error ? cause.message : cause));
@@ -118,7 +232,7 @@ export function ManagementPage() {
   const toggle = async (reviewer: Reviewer) => {
     setBusy(true);
     try {
-      setReviewers(await request('POST', { action: 'toggle', id: reviewer.id, enabled: !reviewer.enabled }));
+      apply(await request('POST', { action: 'toggle', id: reviewer.id, enabled: !reviewer.enabled }));
     } catch (cause) {
       setError(String(cause instanceof Error ? cause.message : cause));
     } finally {
@@ -126,16 +240,69 @@ export function ManagementPage() {
     }
   };
 
-  const remove = async (reviewer: Reviewer) => {
+  const toggleGroup = async (group: Group) => {
     setBusy(true);
     try {
-      setReviewers(await request('POST', { action: 'delete', id: reviewer.id }));
+      apply(await request('POST', { action: 'toggle-group', id: group.id, enabled: !group.enabled }));
     } catch (cause) {
       setError(String(cause instanceof Error ? cause.message : cause));
     } finally {
       setBusy(false);
     }
   };
+
+  const confirmDelete = async () => {
+    const target = pendingDelete;
+    if (!target) return;
+    setBusy(true);
+    try {
+      apply(
+        await request('POST', {
+          action: target.kind === 'group' ? 'delete-group' : 'delete',
+          id: target.id,
+        }),
+      );
+      setPendingDelete(null);
+    } catch (cause) {
+      setError(String(cause instanceof Error ? cause.message : cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const createGroup = async () => {
+    const name = (groupName ?? '').trim();
+    if (!name) {
+      setGroupError('组名不能为空');
+      return;
+    }
+    if (groups.some((group) => group.name === name)) {
+      setGroupError('已有同名的组');
+      return;
+    }
+    setBusy(true);
+    try {
+      apply(await request('POST', { action: 'save-group', group: { name, enabled: false } }));
+      setGroupName(null);
+      setGroupError('');
+    } catch (cause) {
+      setGroupError(String(cause instanceof Error ? cause.message : cause));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const toDraft = (reviewer: Reviewer): Draft => ({
+    name: reviewer.name,
+    purpose: reviewer.purpose,
+    criteria: reviewer.criteria,
+    enabled: reviewer.enabled,
+    tools: reviewer.trigger.tools,
+    toolValue: reviewer.trigger.tools[0]?.pattern ?? '',
+    targets: reviewer.targets,
+    targetKind: 'describe',
+    targetValue: '',
+  });
 
   return (
     <div className="dta-page">
@@ -146,46 +313,75 @@ export function ManagementPage() {
         </p>
       </header>
       <div className="dta-body">
-        <section className="dta-section">
-          <div className="dta-section-head">
-            <span className="dta-section-title">
-              审查员<span className="dta-section-meta">{reviewers.length} 位</span>
-            </span>
-            <button
-              className="dta-add"
-              type="button"
-              onClick={() => {
-                setDraft(EMPTY_DRAFT);
-                setFormError('');
-                setFormOpen(true);
-              }}
-            >
-              ＋ 添加审查员
-            </button>
-          </div>
+        <div className="dta-board">
+          <BoardColumn
+            title="审查员"
+            meta={`${reviewers.length} 位`}
+            actionLabel="＋ 添加审查员"
+            onAction={() => {
+              setDraft(EMPTY_DRAFT);
+              setEditingId(null);
+              setFormError('');
+              setFormOpen(true);
+            }}
+          >
+            {loading ? (
+              <div className="dta-empty dta-empty-center">加载中…</div>
+            ) : reviewers.length === 0 ? (
+              <div className="dta-empty dta-empty-center">还没有审查员</div>
+            ) : (
+              reviewers.map((reviewer) => (
+                <ReviewerRow
+                  key={reviewer.id}
+                  reviewer={reviewer}
+                  busy={busy}
+                  onToggle={() => void toggle(reviewer)}
+                  onEdit={() => {
+                    setDraft(toDraft(reviewer));
+                    setEditingId(reviewer.id);
+                    setFormError('');
+                    setFormOpen(true);
+                  }}
+                  onDelete={() => setPendingDelete({ kind: 'reviewer', id: reviewer.id, name: reviewer.name })}
+                />
+              ))
+            )}
+          </BoardColumn>
 
-          {loading ? (
-            <div className="dta-empty dta-empty-center">加载中…</div>
-          ) : reviewers.length === 0 ? (
-            <div className="dta-empty dta-empty-center">还没有审查员</div>
-          ) : (
-            reviewers.map((reviewer) => (
-              <ReviewerRow
-                key={reviewer.id}
-                reviewer={reviewer}
-                busy={busy}
-                onToggle={() => void toggle(reviewer)}
-                onDelete={() => void remove(reviewer)}
-              />
-            ))
-          )}
+          <BoardColumn
+            title="审查组"
+            meta={`${groups.length} 组`}
+            actionLabel="＋ 新建审查组"
+            onAction={() => {
+              setGroupName('');
+              setGroupError('');
+            }}
+          >
+            {loading ? (
+              <div className="dta-empty dta-empty-center">加载中…</div>
+            ) : groups.length === 0 ? (
+              <div className="dta-empty dta-empty-center">还没有审查组</div>
+            ) : (
+              groups.map((group) => (
+                <GroupRow
+                  key={group.id}
+                  group={group}
+                  count={reviewers.filter((reviewer) => reviewer.groupId === group.id).length}
+                  busy={busy}
+                  onToggle={() => void toggleGroup(group)}
+                  onDelete={() => setPendingDelete({ kind: 'group', id: group.id, name: group.name })}
+                />
+              ))
+            )}
+          </BoardColumn>
+        </div>
 
-          {error ? <div className="dta-empty dta-error">{error}</div> : null}
-        </section>
+        {error ? <div className="dta-empty dta-error">{error}</div> : null}
       </div>
 
       {formOpen ? (
         <ReviewerForm
+          title={editingId ? '编辑审查员' : '添加审查员'}
           draft={draft}
           onChange={(patch) => setDraft((current) => ({ ...current, ...patch }))}
           onSubmit={() => void submit()}
@@ -196,6 +392,65 @@ export function ManagementPage() {
           busy={busy}
           error={formError}
         />
+      ) : null}
+
+      {groupName !== null ? (
+        <div className="dta-overlay" onClick={() => setGroupName(null)}>
+          <div
+            className="dta-modal"
+            style={{ width: 'min(420px, 100%)' }}
+            onClick={(event: { stopPropagation: () => void }) => event.stopPropagation()}
+          >
+            <div className="dta-modal-head">
+              <span className="dta-modal-title">新建审查组</span>
+            </div>
+            <div className="dta-modal-body">
+              <input
+                className="dta-input"
+                placeholder="组名，例如：写文件前必审"
+                value={groupName}
+                autoFocus
+                onChange={(event: { target: { value: string } }) => setGroupName(event.target.value)}
+              />
+              {groupError ? <span className="dta-error">{groupError}</span> : null}
+            </div>
+            <div className="dta-modal-foot">
+              <button className="dta-btn" type="button" onClick={() => setGroupName(null)}>
+                取消
+              </button>
+              <button className="dta-primary" type="button" disabled={busy} onClick={() => void createGroup()}>
+                创建
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : null}
+
+      {pendingDelete ? (
+        <div className="dta-overlay" onClick={() => setPendingDelete(null)}>
+          <div
+            className="dta-modal"
+            style={{ width: 'min(420px, 100%)' }}
+            onClick={(event: { stopPropagation: () => void }) => event.stopPropagation()}
+          >
+            <div className="dta-modal-head">
+              <span className="dta-modal-title">
+                删除{pendingDelete.kind === 'group' ? '审查组' : '审查员'}？
+              </span>
+            </div>
+            <div className="dta-modal-body">
+              <p className="dta-hint">将删除「{pendingDelete.name}」，此操作不可撤销。</p>
+            </div>
+            <div className="dta-modal-foot">
+              <button className="dta-btn" type="button" onClick={() => setPendingDelete(null)}>
+                取消
+              </button>
+              <button className="dta-btn dta-btn-danger" type="button" disabled={busy} onClick={() => void confirmDelete()}>
+                删除
+              </button>
+            </div>
+          </div>
+        </div>
       ) : null}
     </div>
   );

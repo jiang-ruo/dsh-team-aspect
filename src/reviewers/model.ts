@@ -1,21 +1,17 @@
 // 审查员（reviewer）的数据模型与匹配规则。
 //
-// 两处范围都是"集合 + 可自然语言描述"，不用通配符这种隐式写法：
-//   trigger.tools  触发工具：按工具名匹配，或用自然语言描述（交给判定器裁决）；
-//                  空集合 = 任意工具。
+// 两处范围的写法：
+//   trigger.tools  触发工具：按工具名匹配；空集合 = 任意工具。
 //   targets        目标 agent：所有 agent / 主 agent / 所有子 agent / 按名字 /
 //                  按自然语言描述；空集合 = 任意 agent。
 //
-// 同步层只下能确定的结论：名字匹配出 yes/no，自然语言条目返回 defer，
-// 由判定器结合当前 agent 身份与调用参数裁决。
+// 同步层只下能确定的结论：工具名与目标名匹配出 yes/no；目标里的自然语言条目
+// 返回 defer，由判定器结合当前 agent 身份裁决。
 //
-// 名字匹配：子串（忽略大小写）、`*` 通配、或 `/正则/`。这里的 `*` 只出现在用户
-// 手写的 pattern 里，不是本插件自造的"任意"语义。
+// 名字匹配：忽略大小写的子串。
 
-/** 触发工具条目。 */
-export type ToolSpec =
-  | { kind: 'name'; pattern: string }
-  | { kind: 'describe'; text: string };
+/** 触发工具条目：按工具名匹配。 */
+export type ToolSpec = { kind: 'name'; pattern: string };
 
 /** 目标范围条目。 */
 export type TargetSpec =
@@ -25,12 +21,10 @@ export type TargetSpec =
   | { kind: 'name'; pattern: string }
   | { kind: 'describe'; text: string };
 
-/** 触发条件：工具集合 + 参数匹配。 */
+/** 触发条件：工具集合；空集合表示任意工具。 */
 export interface ReviewerTrigger {
   /** 工具集合；空集合表示任意工具。 */
   tools: ToolSpec[];
-  /** 参数匹配：空串表示不限制；`/re/flags` 或纯文本子串。 */
-  match: string;
 }
 
 /** 一条审查员配置。 */
@@ -42,8 +36,35 @@ export interface Reviewer {
   trigger: ReviewerTrigger;
   /** 目标范围集合；空集合等于「所有 agent」。 */
   targets: TargetSpec[];
+  /** 所属审查组；缺省表示未分组，独立生效。 */
+  groupId?: string;
   enabled: boolean;
   createdAt: string;
+}
+
+/** 审查组：一组审查员，可整体启停。 */
+export interface Group {
+  id: string;
+  name: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
+/** 新建审查组时的输入。 */
+export interface GroupInput {
+  name: string;
+  enabled: boolean;
+}
+
+/**
+ * 审查员最终是否生效：自身启用，且所属组（若有）也启用。
+ * 组已被删除时按未分组处理，避免审查员被静默「冻结」。
+ */
+export function isReviewerActive(reviewer: Reviewer, groups: readonly Group[]): boolean {
+  if (!reviewer.enabled) return false;
+  if (!reviewer.groupId) return true;
+  const group = groups.find((entry) => entry.id === reviewer.groupId);
+  return group ? group.enabled : true;
 }
 
 /** 新建/修改审查员时的输入。 */
@@ -53,6 +74,8 @@ export interface ReviewerInput {
   criteria: string;
   trigger: ReviewerTrigger;
   targets: TargetSpec[];
+  /** 所属审查组；缺省表示未分组。 */
+  groupId?: string;
   enabled: boolean;
 }
 
@@ -65,7 +88,7 @@ export interface AgentIdentity {
   parentSession?: string;
 }
 
-/** 单个条目的匹配结论。`defer` 表示同步判不了，需要判定器裁决。 */
+/** 单个条目的匹配结论：名字类给出 yes/no，`defer` 表示同步判不了、要判定器裁决。 */
 export type MatchResult = 'yes' | 'no' | 'defer';
 
 function asString(value: unknown): string {
@@ -80,10 +103,6 @@ export function parseToolSpec(raw: unknown): ToolSpec | undefined {
   if (kind === 'name') {
     const pattern = typeof record.pattern === 'string' ? record.pattern.trim() : '';
     return pattern ? { kind: 'name', pattern } : undefined;
-  }
-  if (kind === 'describe') {
-    const text = typeof record.text === 'string' ? record.text.trim() : '';
-    return text ? { kind: 'describe', text } : undefined;
   }
   return undefined;
 }
@@ -121,10 +140,6 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
   if (!criteria) return { ok: false, error: '判定条件不能为空' };
 
   const triggerRaw = (record.trigger ?? {}) as Record<string, unknown>;
-  const match = typeof triggerRaw.match === 'string' ? triggerRaw.match : '';
-  if (match.startsWith('/') && !/^\/.*\/[a-z]*$/i.test(match)) {
-    return { ok: false, error: '正则应写成 /pattern/flags，或以普通文本作子串匹配' };
-  }
 
   const tools: ToolSpec[] = [];
   if (Array.isArray(triggerRaw.tools)) {
@@ -143,28 +158,49 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
     targets.push(spec);
   }
 
+  const groupId = asString(record.groupId);
+
   return {
     ok: true,
     value: {
       name,
       purpose,
       criteria,
-      trigger: { tools, match },
+      trigger: { tools },
       // 「所有」是默认值：不落盘成条目，空集合即代表它。
       targets: targets.filter((spec) => spec.kind !== 'all'),
-      enabled: record.enabled !== false,
+      ...(groupId ? { groupId } : {}),
+      // 默认不启用：新建的审查员要显式打开「全局启用」才生效。
+      enabled: record.enabled === true,
     },
   };
 }
 
-/** 参数拍平成文本，供参数匹配使用。 */
-export function callArgumentsText(value: unknown): string {
-  if (typeof value === 'string') return value;
-  try {
-    return JSON.stringify(value ?? '');
-  } catch {
-    return String(value);
-  }
+/** 校验审查组输入。 */
+export function parseGroupInput(raw: unknown): { ok: true; value: GroupInput } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object') return { ok: false, error: '输入不是对象' };
+  const record = raw as Record<string, unknown>;
+
+  const name = asString(record.name);
+  if (!name) return { ok: false, error: '组名不能为空' };
+
+  return { ok: true, value: { name, enabled: record.enabled === true } };
+}
+
+/** 把磁盘上的组记录收敛成当前格式；id/name 缺失则丢弃。 */
+export function normalizeGroup(raw: unknown): Group | undefined {
+  if (!raw || typeof raw !== 'object') return undefined;
+  const record = raw as Record<string, unknown>;
+  const id = asString(record.id);
+  const name = asString(record.name);
+  if (!id || !name) return undefined;
+
+  return {
+    id,
+    name,
+    enabled: record.enabled === true,
+    createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
+  };
 }
 
 /** 名字匹配：忽略大小写的纯子串，不做通配或正则。 */
@@ -174,38 +210,11 @@ export function matchName(pattern: string, candidate: string): boolean {
   return candidate.toLowerCase().includes(pattern.toLowerCase());
 }
 
-/** 参数匹配：空串放过，`/正则/` 用正则，其余按子串。 */
-export function matchesArgument(match: string, call: { arguments?: unknown }): boolean {
-  if (!match) return true;
-  const subject = callArgumentsText(call.arguments);
-  const regex = /^\/(.*)\/([a-z]*)$/i.exec(match);
-  if (regex) {
-    try {
-      return new RegExp(regex[1] ?? '', regex[2] ?? '').test(subject);
-    } catch {
-      return false; // 写坏的正则不该把闸门卡死
-    }
-  }
-  return subject.includes(match);
-}
+/** 工具集合是否命中：空集合表示任意工具。 */
+export function matchTools(tools: readonly ToolSpec[], toolName: string): boolean {
+  if (tools.length === 0) return true;
 
-/** 单个工具条目的匹配结论。 */
-export function matchToolSpec(spec: ToolSpec, toolName: string): MatchResult {
-  if (spec.kind === 'describe') return 'defer';
-  return matchName(spec.pattern, toolName) ? 'yes' : 'no';
-}
-
-/** 工具集合的匹配结论：空集合表示任意工具。 */
-export function matchTools(tools: readonly ToolSpec[], toolName: string): { matched: boolean; deferred: boolean } {
-  if (tools.length === 0) return { matched: true, deferred: false };
-
-  let deferred = false;
-  for (const spec of tools) {
-    const result = matchToolSpec(spec, toolName);
-    if (result === 'yes') return { matched: true, deferred: false };
-    if (result === 'defer') deferred = true;
-  }
-  return { matched: deferred, deferred };
+  return tools.some((spec) => matchName(spec.pattern, toolName));
 }
 
 /** 单个目标条目的匹配结论。 */
@@ -239,10 +248,8 @@ export function matchTargets(
 /** 命中的审查员及其是否需要判定器裁决「工具/目标是否适用」。 */
 export interface ReviewerMatch {
   reviewer: Reviewer;
-  /** 触发工具有自然语言描述，或目标范围有自然语言描述时，由判定器裁决。 */
+  /** 目标范围里有自然语言描述时，由判定器裁决目标是否适用。 */
   deferred: boolean;
-  /** 便于日志定位：到底是工具还是目标在等裁决。 */
-  deferredReason?: 'tools' | 'targets' | 'both';
 }
 
 /** 从配置里挑出这次调用命中的、已启用的审查员。 */
@@ -250,30 +257,18 @@ export function activeReviewers(
   reviewers: readonly Reviewer[],
   call: { name: string; arguments?: unknown },
   identity: AgentIdentity,
+  groups: readonly Group[] = [],
 ): ReviewerMatch[] {
   const matches: ReviewerMatch[] = [];
 
   for (const reviewer of reviewers) {
-    if (!reviewer.enabled) continue;
-
-    const tools = matchTools(reviewer.trigger.tools, call.name);
-    if (!tools.matched) continue;
-    if (!matchesArgument(reviewer.trigger.match, call)) continue;
+    if (!isReviewerActive(reviewer, groups)) continue;
+    if (!matchTools(reviewer.trigger.tools, call.name)) continue;
 
     const target = matchTargets(reviewer.targets, identity);
     if (!target.matched) continue;
 
-    const deferred = tools.deferred || target.deferred;
-    matches.push({
-      reviewer,
-      deferred,
-      ...(deferred
-        ? {
-            deferredReason:
-              tools.deferred && target.deferred ? 'both' : tools.deferred ? 'tools' : 'targets',
-          }
-        : {}),
-    });
+    matches.push({ reviewer, deferred: target.deferred });
   }
 
   return matches;
@@ -282,9 +277,7 @@ export function activeReviewers(
 /** 把工具集合渲染成可读文本（给判定提示词与列表 UI 用）。 */
 export function describeTools(tools: readonly ToolSpec[]): string {
   if (tools.length === 0) return '所有工具';
-  return tools
-    .map((spec) => (spec.kind === 'name' ? `指定工具：${spec.pattern}` : `说明：${spec.text}`))
-    .join(' + ');
+  return tools.map((spec) => `指定工具：${spec.pattern}`).join(' + ');
 }
 
 /** 把目标范围渲染成可读文本（给判定提示词与列表 UI 用）。 */
@@ -336,10 +329,12 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     name,
     purpose: typeof record.purpose === 'string' ? record.purpose : '',
     criteria: typeof record.criteria === 'string' ? record.criteria : '',
-    trigger: { tools, match: typeof triggerRaw.match === 'string' ? triggerRaw.match : '' },
+    trigger: { tools },
     // 「所有」是默认值：旧配置里的显式 all 一律收敛成空集合。
     targets: targets.filter((spec) => spec.kind !== 'all'),
-    enabled: record.enabled !== false,
+    ...(asString(record.groupId) ? { groupId: asString(record.groupId) } : {}),
+    // 默认不启用：磁盘上缺这个字段的旧记录一律按停用处理。
+    enabled: record.enabled === true,
     createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
   };
 }

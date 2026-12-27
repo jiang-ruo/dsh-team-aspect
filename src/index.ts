@@ -22,7 +22,7 @@ import type { JudgeRoute, LlmLike } from './judge/call.ts';
 import { formatDenyReason } from './judge/prompt.ts';
 import { activeReviewers } from './reviewers/model.ts';
 import type { AgentIdentity, ReviewerMatch } from './reviewers/model.ts';
-import { listReviewers } from './reviewers/store.ts';
+import { listGroups, listReviewers } from './reviewers/store.ts';
 
 export const name = PLUGIN_NAME;
 
@@ -92,7 +92,7 @@ export function apply(ctx: HostContext): void {
       let matched: ReviewerMatch[] = [];
       try {
         const identity = await resolveIdentity(agent);
-        matched = activeReviewers(await listReviewers(), exec, identity);
+        matched = activeReviewers(await listReviewers(), exec, identity, await listGroups());
       } catch (error) {
         ctx.logger.warn(`${LOG_PREFIX} reviewers load failed: ${String(error)}`);
       }
@@ -190,7 +190,6 @@ async function review(
     interceptor: reviewer,
     snapshot,
     ...(primary.deferred ? { deferred: true } : {}),
-    ...(primary.deferredReason ? { deferredReason: primary.deferredReason } : {}),
   });
 
   try {

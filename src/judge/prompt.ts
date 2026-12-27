@@ -21,7 +21,7 @@ export interface JudgeInterceptor {
   /** 目标范围（渲染进提示词；空表示所有 agent）。 */
   targets?: readonly TargetSpec[];
   /** 触发工具（渲染进提示词；空表示任意工具）。 */
-  trigger?: { tools: readonly ToolSpec[]; match: string };
+  trigger?: { tools: readonly ToolSpec[] };
 }
 
 /** 判定结论。 */
@@ -47,7 +47,7 @@ const SYSTEM_PROMPT = [
 export function buildJudgePrompt(
   interceptor: JudgeInterceptor,
   snapshot: JudgeInputSnapshot,
-  options: { deferred?: boolean; deferredReason?: 'tools' | 'targets' | 'both' } = {},
+  options: { deferred?: boolean } = {},
 ): { system: string; user: string } {
   const lines: string[] = [];
 
@@ -56,7 +56,6 @@ export function buildJudgePrompt(
   lines.push(`目的（用户意图）：${interceptor.purpose}`);
   lines.push(`判定条件：${interceptor.criteria}`);
   lines.push(`触发工具：${describeTools(interceptor.trigger?.tools ?? [])}`);
-  if (interceptor.trigger?.match) lines.push(`参数匹配：${interceptor.trigger.match}`);
   lines.push(`目标范围：${describeTargets(interceptor.targets ?? [])}`);
   lines.push('');
 
@@ -73,12 +72,7 @@ export function buildJudgePrompt(
 
   if (options.deferred) {
     lines.push('# 需要你判断适用范围');
-    if (options.deferredReason === 'tools' || options.deferredReason === 'both') {
-      lines.push('该审查员的「触发工具」里有自然语言描述：先判断这次调用的工具是否落在描述范围内。');
-    }
-    if (options.deferredReason === 'targets' || options.deferredReason === 'both') {
-      lines.push('该审查员的「目标范围」里有自然语言描述：先判断上面这个 agent 是否落在描述范围内。');
-    }
+    lines.push('该审查员的「目标范围」里有自然语言描述：先判断上面这个 agent 是否落在描述范围内。');
     lines.push('不在范围内则判 allow，并在理由里说明「不适用」。');
     lines.push('');
   }

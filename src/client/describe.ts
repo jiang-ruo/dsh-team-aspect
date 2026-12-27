@@ -3,7 +3,7 @@
 import type { TargetSpec, ToolSpec } from './types.ts';
 
 export function describeTool(spec: ToolSpec): string {
-  return spec.kind === 'name' ? `指定工具：${spec.pattern}` : `说明：${spec.text}`;
+  return `指定工具：${spec.pattern}`;
 }
 
 export function describeTarget(spec: TargetSpec): string {

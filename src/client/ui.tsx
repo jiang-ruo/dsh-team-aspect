@@ -133,6 +133,7 @@ export function SpecEditor({
 
 /** 添加审查员的弹窗。 */
 export function ReviewerForm({
+  title,
   draft,
   onChange,
   onSubmit,
@@ -140,6 +141,8 @@ export function ReviewerForm({
   busy,
   error,
 }: {
+  /** 弹窗标题：新建与编辑共用同一个表单。 */
+  title: string;
   draft: Draft;
   onChange: (patch: Partial<Draft>) => void;
   onSubmit: () => void;
@@ -199,7 +202,7 @@ export function ReviewerForm({
     <div className="dta-overlay" onClick={onCancel}>
       <div className="dta-modal" onClick={(event: { stopPropagation: () => void }) => event.stopPropagation()}>
         <div className="dta-modal-head">
-          <span className="dta-modal-title">添加审查员</span>
+          <span className="dta-modal-title">{title}</span>
           <button className="dta-btn" type="button" onClick={onCancel}>
             关闭
           </button>
@@ -211,6 +214,22 @@ export function ReviewerForm({
               className="dta-input"
               value={draft.name}
               onChange={(event: { target: { value: string } }) => onChange({ name: event.target.value })}
+            />
+          </Field>
+
+          <Field label="目的" hint="你的意图，会作为判定依据">
+            <textarea
+              className="dta-textarea"
+              value={draft.purpose}
+              onChange={(event: { target: { value: string } }) => onChange({ purpose: event.target.value })}
+            />
+          </Field>
+
+          <Field label="判定条件" hint="必填：什么情况算违反">
+            <textarea
+              className="dta-textarea"
+              value={draft.criteria}
+              onChange={(event: { target: { value: string } }) => onChange({ criteria: event.target.value })}
             />
           </Field>
 
@@ -253,44 +272,14 @@ export function ReviewerForm({
               className="dta-textarea"
               rows={2}
               value={draft.toolValue}
-              placeholder="所有工具（可用自然语言描述）"
+              placeholder="所有工具（输入工具名，留空表示任意）"
               onChange={(event: { target: { value: string } }) => {
                 const value = event.target.value;
-                const text = value.trim();
-                // 纯标识符按工具名处理，其余按自然语言描述处理，两种情况宿主的匹配逻辑都支持。
-                const spec: ToolSpec | undefined = text
-                  ? /^[A-Za-z0-9_.*-]+$/.test(text)
-                    ? { kind: 'name', pattern: text }
-                    : { kind: 'describe', text }
-                  : undefined;
-                onChange({ toolValue: value, tools: spec ? [spec] : [] });
+                const pattern = value.trim();
+                onChange({ toolValue: value, tools: pattern ? [{ kind: 'name', pattern }] : [] });
               }}
             />
           </Collapse>
-
-          <Field label="参数匹配" hint="留空不限制；支持子串或 /正则/">
-            <input
-              className="dta-input"
-              value={draft.match}
-              onChange={(event: { target: { value: string } }) => onChange({ match: event.target.value })}
-            />
-          </Field>
-
-          <Field label="目的" hint="你的意图，会作为判定依据">
-            <textarea
-              className="dta-textarea"
-              value={draft.purpose}
-              onChange={(event: { target: { value: string } }) => onChange({ purpose: event.target.value })}
-            />
-          </Field>
-
-          <Field label="判定条件" hint="必填：什么情况算违反">
-            <textarea
-              className="dta-textarea"
-              value={draft.criteria}
-              onChange={(event: { target: { value: string } }) => onChange({ criteria: event.target.value })}
-            />
-          </Field>
         </div>
 
         <div className="dta-modal-foot">

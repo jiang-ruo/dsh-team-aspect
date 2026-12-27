@@ -125,15 +125,13 @@ export async function callJudge(options: {
   interceptor: JudgeInterceptor;
   snapshot: JudgeInputSnapshot;
   timeoutMs?: number;
-  /** 触发工具或目标范围里有自然语言描述，需要判定器先判「是否适用」。 */
+  /** 目标范围里有自然语言描述，需要判定器先判「是否适用」。 */
   deferred?: boolean;
-  deferredReason?: 'tools' | 'targets' | 'both';
 }): Promise<JudgeCallResult> {
   const { llm, route, interceptor, snapshot } = options;
   const timeoutMs = options.timeoutMs ?? judgeTimeoutMs();
   const prompt = buildJudgePrompt(interceptor, snapshot, {
     ...(options.deferred ? { deferred: true } : {}),
-    ...(options.deferredReason ? { deferredReason: options.deferredReason } : {}),
   });
 
   const controller = new AbortController();

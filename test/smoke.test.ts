@@ -16,13 +16,15 @@ import {
   activeReviewers,
   describeTools,
   describeTargets,
+  isReviewerActive,
   matchName,
   matchTargets,
   matchTools,
-  matchesArgument,
+  normalizeGroup,
+  parseGroupInput,
   parseReviewerInput,
 } from '../src/reviewers/model.ts';
-import type { AgentIdentity, Reviewer } from '../src/reviewers/model.ts';
+import type { AgentIdentity, Group, Reviewer } from '../src/reviewers/model.ts';
 import { registerReviewerRoutes, REVIEWERS_PATH } from '../src/api/reviewers.ts';
 import { collectSnapshot, truncate } from '../src/context/collect.ts';
 import type { SessionLike } from '../src/context/collect.ts';
@@ -129,47 +131,23 @@ test('审查员输入校验：名称/目的/判定条件必填，触发条件有
   assert.equal(ok.ok, true);
   if (!ok.ok) return;
   assert.deepEqual(ok.value.trigger.tools, []);
-  assert.equal(ok.value.trigger.match, '');
   assert.deepEqual(ok.value.targets, []);
-  assert.equal(ok.value.enabled, true);
+  assert.equal(ok.value.enabled, false); // 默认不启用
 
   // 「所有」是默认值，不落盘成条目
-  const withAll = parseReviewerInput({
-    name: 'n',
-    purpose: 'p',
-    criteria: 'c',
-    targets: [{ kind: 'all' }, { kind: 'root' }],
-  });
+  const withAll = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c', targets: [{ kind: 'all' }, { kind: 'root' }] });
   assert.equal(withAll.ok, true);
   if (withAll.ok) assert.deepEqual(withAll.value.targets, [{ kind: 'root' }]);
-
-  const badRegex = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c', trigger: { tools: [], match: '/abc' } });
-  assert.equal(badRegex.ok, false);
 });
 
-test('触发工具集合：空集合=所有工具，指定工具与说明各走各的', () => {
-  assert.deepEqual(matchTools([], 'pwsh'), { matched: true, deferred: false });
-  assert.deepEqual(matchTools([{ kind: 'name', pattern: 'pwsh' }], 'pwsh'), { matched: true, deferred: false });
-  assert.deepEqual(matchTools([{ kind: 'name', pattern: 'read' }], 'pwsh'), { matched: false, deferred: false });
-  assert.deepEqual(matchTools([{ kind: 'describe', text: '所有写文件的工具' }], 'pwsh'), {
-    matched: true,
-    deferred: true,
-  });
-  assert.deepEqual(matchTools([{ kind: 'name', pattern: 'read' }, { kind: 'describe', text: 'x' }], 'pwsh'), {
-    matched: true,
-    deferred: true,
-  });
+test('触发工具集合：空集合=所有工具，只按工具名匹配', () => {
+  assert.equal(matchTools([], 'pwsh'), true);
+  assert.equal(matchTools([{ kind: 'name', pattern: 'pwsh' }], 'pwsh'), true);
+  assert.equal(matchTools([{ kind: 'name', pattern: 'PW' }], 'pwsh'), true);
+  assert.equal(matchTools([{ kind: 'name', pattern: 'read' }], 'pwsh'), false);
+  assert.equal(matchTools([{ kind: 'name', pattern: 'read' }, { kind: 'name', pattern: 'pwsh' }], 'pwsh'), true);
   assert.equal(describeTools([]), '所有工具');
   assert.equal(describeTools([{ kind: 'name', pattern: 'pwsh' }]), '指定工具：pwsh');
-});
-
-test('参数匹配：空串放过、子串、正则、坏正则不炸', () => {
-  const call = { arguments: { command: 'Remove-Item a.log' } };
-  assert.equal(matchesArgument('', call), true);
-  assert.equal(matchesArgument('a.log', call), true);
-  assert.equal(matchesArgument('b.log', call), false);
-  assert.equal(matchesArgument('/remove-item/i', call), true);
-  assert.equal(matchesArgument('/([a-z/', call), false);
 });
 
 test('名字匹配是纯子串，忽略大小写，不做通配或正则', () => {
@@ -215,7 +193,7 @@ test('审查员命中：启用 + 触发 + 目标三者都满足', () => {
     name: '日志守卫',
     purpose: '不要动旧日志',
     criteria: '删除 .log 算违反',
-    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }], match: '' },
+    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
     targets: [{ kind: 'all' }],
     enabled: true,
     createdAt: '2026-12-26T00:00:00.000Z',
@@ -227,6 +205,64 @@ test('审查员命中：启用 + 触发 + 目标三者都满足', () => {
   assert.equal(activeReviewers([{ ...reviewer, enabled: false }], call, root).length, 0);
   assert.equal(activeReviewers([{ ...reviewer, targets: [{ kind: 'subagents' }] }], call, root).length, 0);
   assert.equal(activeReviewers([reviewer], { name: 'read' }, root).length, 0);
+});
+
+test('审查组：组停用时组内成员整体失效，未分组独立生效', () => {
+  const group: Group = { id: 'g1', name: '写文件前必审', enabled: false, createdAt: '2026-12-26T00:00:00.000Z' };
+  const inGroup: Reviewer = {
+    id: 'r1',
+    name: '日志守卫',
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [] },
+    targets: [],
+    groupId: 'g1',
+    enabled: true,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  };
+  const { groupId: _dropped, ...rest } = inGroup;
+  const standalone: Reviewer = rest;
+
+  assert.equal(isReviewerActive(inGroup, [{ ...group, enabled: true }]), true);
+  assert.equal(isReviewerActive(inGroup, [group]), false, '组停用 → 成员不生效');
+  assert.equal(isReviewerActive(inGroup, []), true, '组被删 → 按未分组处理');
+  assert.equal(isReviewerActive(standalone, [group]), true, '未分组不受组影响');
+  assert.equal(isReviewerActive({ ...inGroup, enabled: false }, [{ ...group, enabled: true }]), false);
+});
+
+test('审查组：activeReviewers 过滤掉停用组的成员', () => {
+  const group: Group = { id: 'g1', name: '组A', enabled: false, createdAt: '2026-12-26T00:00:00.000Z' };
+  const reviewer: Reviewer = {
+    id: 'r1',
+    name: '日志守卫',
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    targets: [],
+    groupId: 'g1',
+    enabled: true,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  };
+  const call = { name: 'pwsh', arguments: {} };
+  const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
+
+  assert.equal(activeReviewers([reviewer], call, rootIdentity, [group]).length, 0);
+  assert.equal(activeReviewers([reviewer], call, rootIdentity, [{ ...group, enabled: true }]).length, 1);
+});
+
+test('审查组输入校验与归一化：组名必填、默认不启用', () => {
+  assert.equal(parseGroupInput({ name: '' }).ok, false);
+  assert.equal(parseGroupInput('nope').ok, false);
+
+  const ok = parseGroupInput({ name: ' 组A ' });
+  assert.equal(ok.ok, true);
+  if (ok.ok) {
+    assert.equal(ok.value.name, '组A');
+    assert.equal(ok.value.enabled, false);
+  }
+
+  assert.equal(normalizeGroup({ name: 'x' }), undefined, '缺 id 的组记录丢弃');
+  assert.equal(normalizeGroup({ id: 'g1', name: '组A' })?.enabled, false, '磁盘缺 enabled 按停用');
 });
 
 test('审查员接口：GET 返回列表，POST 未知 action 报 400', async () => {

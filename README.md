@@ -8,7 +8,8 @@ agent（含 AgentTeams 成员）。
 
 ## 状态
 
-Step 1（骨架）完成。当前只注册插件行 + 打一条启动日志，无拦截、无 UI。
+可用：工具调用闸门、判定输入采集、LLM 判定、判定与上下文落盘、左侧栏审查员管理页
+（增删改、启停）。尚无：套（分组启停）、右侧栏会话审计、会话级拦截组。
 
 ## 安装
 
@@ -31,14 +32,15 @@ test/                node:test 测试（TS 直接跑，Node 原生类型剥离�
 dist/                构建产物（提交进仓库，安装方无需构建）
 ```
 
-宿主按职责分目录（Step 2 起逐步填充，不塞进单文件）：
+宿主按职责分目录，不塞进单文件：
 
 ```
-src/interceptors/  拦截器与套的数据模型、持久化、触发条件匹配、目标匹配
+src/reviewers/     审查员数据模型、匹配规则、持久化
+src/api/           宿主 HTTP 接口（审查员增删改查）
 src/context/       判定输入采集（本轮用户输入 / thinking / 回复 / 已发生调用）
 src/judge/         LLM 判定（提示词装配、调用、输出解析、超时）
-src/audit/         拦截记录与落盘
-src/gate.ts        工具调用闸门（tools/pre-execute）
+src/audit/         判定与上下文落盘
+src/gate.ts        工具调用闸门决策（tools/pre-execute）
 ```
 
 两部分都由 `esbuild`（`build.mjs`）打包：

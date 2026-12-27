@@ -3,8 +3,18 @@
 // 单一路径，GET 取列表，POST 按 action 执行 save / delete / toggle。
 // 走 DSH 的 WebServer 注册，默认要求认证（与其它插件的 `/plugins/<id>/...` 一致）。
 
-import { parseReviewerInput } from '../reviewers/model.ts';
-import { deleteReviewer, listReviewers, setReviewerEnabled, upsertReviewer } from '../reviewers/store.ts';
+import { parseGroupInput, parseReviewerInput } from '../reviewers/model.ts';
+import type { Group, Reviewer } from '../reviewers/model.ts';
+import {
+  deleteGroup,
+  deleteReviewer,
+  listGroups,
+  listReviewers,
+  setGroupEnabled,
+  setReviewerEnabled,
+  upsertGroup,
+  upsertReviewer,
+} from '../reviewers/store.ts';
 
 /** 接口路径。 */
 export const REVIEWERS_PATH = '/plugins/dsh-team-aspect/reviewers';
@@ -40,6 +50,17 @@ function send(res: ResponseLike, status: number, payload: unknown): void {
     'cache-control': 'no-store',
   });
   res.end(JSON.stringify(payload));
+}
+
+/** 统一回全量状态：任何一次写操作后 UI 都能直接刷新两份列表。 */
+async function sendState(
+  res: ResponseLike,
+  next: { reviewers?: Reviewer[]; groups?: Group[] } = {},
+): Promise<void> {
+  send(res, 200, {
+    reviewers: next.reviewers ?? (await listReviewers()),
+    groups: next.groups ?? (await listGroups()),
+  });
 }
 
 function readBody(req: RequestLike): Promise<unknown> {
@@ -97,7 +118,7 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
       const method = (req.method ?? 'GET').toUpperCase();
 
       if (method === 'GET') {
-        send(res, 200, { reviewers: await listReviewers() });
+        send(res, 200, { reviewers: await listReviewers(), groups: await listGroups() });
         return;
       }
 
@@ -124,7 +145,7 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           return;
         }
         const id = typeof record.id === 'string' ? record.id : undefined;
-        send(res, 200, { reviewers: await upsertReviewer(parsed.value, id) });
+        await sendState(res, { reviewers: await upsertReviewer(parsed.value, id) });
         return;
       }
 
@@ -133,7 +154,7 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           send(res, 400, { error: '缺少 id' });
           return;
         }
-        send(res, 200, { reviewers: await deleteReviewer(record.id) });
+        await sendState(res, { reviewers: await deleteReviewer(record.id) });
         return;
       }
 
@@ -142,7 +163,38 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           send(res, 400, { error: '缺少 id 或 enabled' });
           return;
         }
-        send(res, 200, { reviewers: await setReviewerEnabled(record.id, record.enabled) });
+        await sendState(res, { reviewers: await setReviewerEnabled(record.id, record.enabled) });
+        return;
+      }
+
+      if (action === 'save-group') {
+        const parsed = parseGroupInput(record.group);
+        if (!parsed.ok) {
+          send(res, 400, { error: parsed.error });
+          return;
+        }
+        const id = typeof record.id === 'string' ? record.id : undefined;
+        await sendState(res, { groups: await upsertGroup(parsed.value, id) });
+        return;
+      }
+
+      if (action === 'delete-group') {
+        if (typeof record.id !== 'string') {
+          send(res, 400, { error: '缺少 id' });
+          return;
+        }
+        // 删组会连带把成员移出该组，所以两份列表都要重读。
+        await deleteGroup(record.id);
+        await sendState(res);
+        return;
+      }
+
+      if (action === 'toggle-group') {
+        if (typeof record.id !== 'string' || typeof record.enabled !== 'boolean') {
+          send(res, 400, { error: '缺少 id 或 enabled' });
+          return;
+        }
+        await sendState(res, { groups: await setGroupEnabled(record.id, record.enabled) });
         return;
       }
 
