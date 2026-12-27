@@ -60,6 +60,14 @@
 .dta-input, .dta-textarea, .dta-select { width: 100%; box-sizing: border-box; font: inherit; font-size: 12px; padding: 6px 8px;
   border-radius: 7px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
 .dta-textarea { min-height: 56px; resize: vertical; }
+.dta-input::placeholder, .dta-textarea::placeholder { color: var(--dsw-alias-label-tertiary); opacity: 1; }
+.dta-collapse { border: 1px solid var(--dsw-alias-border-l1); border-radius: 8px; background: var(--dsw-alias-bg-layer-2); }
+.dta-collapse-summary { display: flex; align-items: baseline; gap: 8px; padding: 8px 10px; font-size: 12px; cursor: pointer; list-style: none; }
+.dta-collapse-summary::-webkit-details-marker { display: none; }
+.dta-collapse-summary::marker { content: ''; }
+.dta-collapse-title { font-weight: 600; }
+.dta-collapse-meta { font-size: 11px; color: var(--dsw-alias-label-tertiary); }
+.dta-collapse-body { padding: 0 10px 10px; }
 .dta-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 .dta-spec-list { display: grid; gap: 6px; }
 .dta-spec-row { display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
@@ -92,7 +100,6 @@
     | { kind: 'name'; pattern: string }
     | { kind: 'describe'; text: string };
 
-  type ToolKind = 'name' | 'describe';
   type TargetKind = 'name' | 'describe' | 'root' | 'subagents' | 'all';
 
   interface Reviewer {
@@ -113,7 +120,6 @@
     match: string;
     enabled: boolean;
     tools: ToolSpec[];
-    toolKind: ToolKind;
     toolValue: string;
     targets: TargetSpec[];
     targetKind: TargetKind;
@@ -127,17 +133,11 @@
     match: '',
     enabled: true,
     tools: [],
-    toolKind: 'name',
     toolValue: '',
     targets: [],
     targetKind: 'describe',
     targetValue: '',
   };
-
-  const TOOL_CHOICES: { value: ToolKind; label: string }[] = [
-    { value: 'name', label: '按名字' },
-    { value: 'describe', label: '按描述' },
-  ];
 
   const TARGET_CHOICES: { value: TargetKind; label: string }[] = [
     { value: 'root', label: '主会话' },
@@ -227,6 +227,27 @@
         );
       }
 
+      /** 折叠区：默认收起，标题旁显示当前取值，展开后才显示具体设置。 */
+      function Collapse({
+        title,
+        summary,
+        children,
+      }: {
+        title: string;
+        summary: string;
+        children: React.ReactNode;
+      }) {
+        return (
+          <details className="dta-collapse">
+            <summary className="dta-collapse-summary">
+              <span className="dta-collapse-title">{title}</span>
+              <span className="dta-collapse-meta">{summary}</span>
+            </summary>
+            <div className="dta-collapse-body">{children}</div>
+          </details>
+        );
+      }
+
       /** 集合编辑器：chip 列表 + 「类型 + 值 + 添加」。 */
       function SpecEditor({
         label,
@@ -243,7 +264,7 @@
         onAdd,
         onRemove,
       }: {
-        label: string;
+        label?: string;
         hint?: string;
         emptyText?: string;
         /** 选「说明」时用大文本框而不是单行输入。 */
@@ -262,10 +283,12 @@
         const useTextarea = kind === 'describe' && describeAsTextarea === true;
         return (
           <div className="dta-field">
-            <span className="dta-label">
-              {label}
-              {hint ? <span className="dta-hint">　{hint}</span> : null}
-            </span>
+            {label || hint ? (
+              <span className="dta-label">
+                {label}
+                {hint ? <span className="dta-hint">　{hint}</span> : null}
+              </span>
+            ) : null}
 
             <div className="dta-spec-list">
               {rows.length === 0 ? (
@@ -338,24 +361,6 @@
         busy: boolean;
         error: string;
       }) {
-        const addTool = () => {
-          const text = draft.toolValue.trim();
-          const spec: ToolSpec | undefined =
-            draft.toolKind === 'name'
-              ? text
-                ? { kind: 'name', pattern: text }
-                : undefined
-              : text
-                ? { kind: 'describe', text }
-                : undefined;
-          if (!spec) {
-            onChange({ toolValue: '' });
-            return;
-          }
-          const exists = draft.tools.some((entry) => sameSpec(entry, spec));
-          onChange({ tools: exists ? draft.tools : [...draft.tools, spec], toolValue: '' });
-        };
-
         /** 待确认的合并：主会话 + 团队其它成员 覆盖全部，但当前还带着其它条目。 */
         const [pendingMerge, setPendingMerge] = useState<{ merged: TargetSpec[] } | null>(null);
 
@@ -422,51 +427,57 @@
                   />
                 </Field>
 
-                <SpecEditor
-                  label="目标范围"
-                  emptyText="所有会话和成员"
-                  describeAsTextarea
-                  rows={draft.targets.map((spec, index) => ({
-                    key: `target-${index}`,
-                    text: describeTarget(spec),
-                  }))}
-                  choices={TARGET_CHOICES}
-                  kind={draft.targetKind}
-                  value={draft.targetValue}
-                  placeholder={
-                    draft.targetKind === 'name'
-                      ? '指定成员的名字，例如 tester'
-                      : '用一段提示词描述要审查的对象，例如：只审查负责写测试的成员（新加入的成员也适用）'
-                  }
-                  onKind={(kind) => onChange({ targetKind: kind as TargetKind, targetValue: '' })}
-                  onValue={(value) => onChange({ targetValue: value })}
-                  onAdd={addTarget}
-                  onRemove={(key) => {
-                    const index = Number(key.split('-')[1]);
-                    commitTargets(draft.targets.filter((_, position) => position !== index));
-                  }}
-                />
+                <Collapse
+                  title="目标对象"
+                  summary={draft.targets.length === 0 ? '所有会话和成员' : `${draft.targets.length} 条`}
+                >
+                  <SpecEditor
+                    emptyText="所有会话和成员"
+                    describeAsTextarea
+                    rows={draft.targets.map((spec, index) => ({
+                      key: `target-${index}`,
+                      text: describeTarget(spec),
+                    }))}
+                    choices={TARGET_CHOICES}
+                    kind={draft.targetKind}
+                    value={draft.targetValue}
+                    placeholder={
+                      draft.targetKind === 'name'
+                        ? '指定成员的名字，例如 tester'
+                        : '用一段提示词描述要审查的对象，例如：只审查负责写测试的成员（新加入的成员也适用）'
+                    }
+                    onKind={(kind) => onChange({ targetKind: kind as TargetKind, targetValue: '' })}
+                    onValue={(value) => onChange({ targetValue: value })}
+                    onAdd={addTarget}
+                    onRemove={(key) => {
+                      const index = Number(key.split('-')[1]);
+                      commitTargets(draft.targets.filter((_, position) => position !== index));
+                    }}
+                  />
+                </Collapse>
 
-                <SpecEditor
-                  label="触发工具"
-                  hint="空着 = 所有工具"
-                  emptyText="（空：所有工具）"
-                  rows={draft.tools.map((spec, index) => ({
-                    key: `tool-${index}`,
-                    text: describeTool(spec),
-                  }))}
-                  choices={TOOL_CHOICES}
-                  kind={draft.toolKind}
-                  value={draft.toolValue}
-                  placeholder="例如：所有会写文件的工具"
-                  onKind={(kind) => onChange({ toolKind: kind as ToolKind, toolValue: '' })}
-                  onValue={(value) => onChange({ toolValue: value })}
-                  onAdd={addTool}
-                  onRemove={(key) => {
-                    const index = Number(key.split('-')[1]);
-                    onChange({ tools: draft.tools.filter((_, position) => position !== index) });
-                  }}
-                />
+                <Collapse
+                  title="工具审查"
+                  summary={draft.tools.length === 0 ? '所有工具' : describeTool(draft.tools[0] as ToolSpec)}
+                >
+                  <textarea
+                    className="dta-textarea"
+                    rows={2}
+                    value={draft.toolValue}
+                    placeholder="所有工具（可用自然语言描述）"
+                    onChange={(event: { target: { value: string } }) => {
+                      const value = event.target.value;
+                      const text = value.trim();
+                      // 纯标识符按工具名处理，其余按自然语言描述处理，两种情况宿主的匹配逻辑都支持。
+                      const spec: ToolSpec | undefined = text
+                        ? /^[A-Za-z0-9_.*\-]+$/.test(text)
+                          ? { kind: 'name', pattern: text }
+                          : { kind: 'describe', text }
+                        : undefined;
+                      onChange({ toolValue: value, tools: spec ? [spec] : [] });
+                    }}
+                  />
+                </Collapse>
 
                 <Field label="参数匹配" hint="留空不限制；支持子串或 /正则/">
                   <input
