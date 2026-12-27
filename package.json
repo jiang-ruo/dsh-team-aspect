@@ -6,14 +6,14 @@
   "main": "./dist/index.js",
   "exports": {
     ".": "./dist/index.js",
-    "./client": "./dist/client/index.js"
+    "./client": "./dist/client.js"
   },
   "files": [
     "dist",
     "cordis.patch.yml"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node build.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node test/smoke.test.ts",
     "check": "pnpm build && pnpm test"
@@ -41,6 +41,7 @@
   "devDependencies": {
     "@types/node": "^24.7.0",
     "@types/react": "^18.3.33",
+    "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
   },
   "license": "MIT"

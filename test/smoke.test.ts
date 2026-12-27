@@ -56,7 +56,7 @@ test('清单声明 host / client 双入口与 bundle patch', () => {
   assert.equal(manifest.dsh.bundle.patch, './cordis.patch.yml');
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.equal(manifest.exports['.'], './dist/index.js');
-  assert.equal(manifest.exports['./client'], './dist/client/index.js');
+  assert.equal(manifest.exports['./client'], './dist/client.js');
   assert.ok(manifest.engines.dsh, 'engines.dsh 缺失');
 });
 
@@ -70,15 +70,17 @@ test('client 入口注册左侧栏页面与图标', async () => {
   const text = await readFile(path.join(root, 'src/client/index.tsx'), 'utf8');
   assert.match(text, /__ModuleLoader__\.load\(/);
   assert.match(text, /id:\s*PANEL_ID/);
-  assert.ok(text.includes(`'${manifest.name}'`), '客户端面板 id 的取值应与包名一致');
   assert.ok(text.includes("name: 'main'"), '缺少 main 页面注册');
   assert.ok(text.includes("name: 'sidebar.panellist'"), '缺少左侧栏入口注册');
+
+  const constants = await readFile(path.join(root, 'src/client/constants.ts'), 'utf8');
+  assert.ok(constants.includes(`'${manifest.name}'`), '客户端面板 id 的取值应与包名一致');
 });
 
 test('client 产物不向全局作用域泄漏声明', async () => {
   // 这些 bundle 以经典脚本在全局作用域执行：顶层 const/function 会与其它插件撞名
   // 并直接抛错，从而导致 "loaded without registering ... via __ModuleLoader__.load"。
-  const target = path.join(root, 'dist/client/index.js');
+  const target = path.join(root, manifest.exports['./client'] as string);
   const text = await readFile(target, 'utf8').catch(() => undefined);
   if (text === undefined) return; // 未构建时跳过
   const leaked = text.split('\n').filter((line) => /^(const|let|var|function|class)\s/.test(line));

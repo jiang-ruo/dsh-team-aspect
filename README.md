@@ -23,10 +23,10 @@ Step 1（骨架）完成。当前只注册插件行 + 打一条启动日志，�
 package.json         清单：host / client 双入口、bundle patch、engines.dsh
 cordis.patch.yml     profile 插件名单插入行
 tsconfig.json        类型检查（noEmit）
-tsconfig.build.json  构建（tsc 输出到 dist/）
+build.mjs            构建：esbuild 把宿主与客户端各打成一个产物
 src/constants.ts     跨模块复用的字面量（插件名、日志前缀）
 src/index.ts         宿主入口（只做装配）
-src/client/index.ts  浏览器入口（当前为空壳）
+src/client/          浏览器端：index 入口 / page 页面 / ui 表单零件 / api 取数 / styles 样式
 test/                node:test 测试（TS 直接跑，Node 原生类型剥离）
 dist/                构建产物（提交进仓库，安装方无需构建）
 ```
@@ -41,17 +41,22 @@ src/audit/         拦截记录与落盘
 src/gate.ts        工具调用闸门（tools/pre-execute）
 ```
 
-构建用 `tsc`（`tsconfig.build.json`）：`src/` → `dist/`，宿主为原生 ESM。
-`dist/` 必须一起提交，因为从 GitHub / npm 安装时不会执行构建。
+两部分都由 `esbuild`（`build.mjs`）打包：
 
-暂未引入打包器：当前客户端为单文件，`tsc` 即可。Step 8 的 JSX 客户端若需要
-打包，届时再评估。
+- 宿主：`src/index.ts` → 单个 `dist/index.js`（ESM，Node 直接 import）
+- 客户端：`src/client/` 多文件 → 单个 `dist/client.js`
+
+客户端必须打成单文件：DSH 的客户端入口是一个模块，浏览器侧不解析相对 import。
+React 不能用 import 引入 —— 浏览器侧只有 ModuleLoader 传给 `factory` 的 `require`，
+入口取出后注入 `src/client/runtime.ts`。
+
+`dist/` 必须一起提交，因为从 GitHub / npm 安装时不会执行构建。
 
 ## 开发
 
 ```
-pnpm typecheck   # tsc --noEmit
-pnpm build       # tsc -p tsconfig.build.json → dist/
+pnpm typecheck   # tsc --noEmit（只做类型检查，不产出）
+pnpm build       # node build.mjs（esbuild：宿主 + 客户端）
 pnpm test        # node test/smoke.test.ts（Node 原生类型剥离）
 pnpm check       # build + test
 ```
