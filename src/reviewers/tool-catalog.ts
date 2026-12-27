@@ -23,12 +23,10 @@ interface CatalogState {
 }
 
 const cache = new Map<string, CatalogState>();
-const SOURCE = 'request';
 
 function normalize(value: unknown): CatalogState {
   if (!value || typeof value !== 'object' || Array.isArray(value)) return { generation: 0, entries: [] };
   const record = value as Record<string, unknown>;
-  if (record.source !== SOURCE) return { generation: 0, entries: [] }; // 旧格式/来源不明：不采信
 
   const entries: CatalogEntry[] = [];
   const rawTools = Array.isArray(record.tools) ? record.tools : [];
@@ -104,7 +102,7 @@ export async function mergeToolCatalog(
   const temp = `${target}.${process.pid}.tmp`;
   await writeFile(
     temp,
-    `${JSON.stringify({ source: SOURCE, generation: next.generation, tools: next.entries }, null, 2)}\n`,
+    `${JSON.stringify({ generation: next.generation, tools: next.entries }, null, 2)}\n`,
     'utf8',
   );
   await rename(temp, target);

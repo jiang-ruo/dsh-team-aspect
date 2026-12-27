@@ -1,13 +1,14 @@
 // 判定记录落盘：一次判定请求一条，内含逐条审查员的结论。
 //
-// 位置：`~/.dsh/dsh-team-aspect/logs/judge-<sessionId>.jsonl`。
+// 位置：与该会话的其它文件放在一起 —— `~/.dsh/dsh-team-aspect/sessions/<sessionId>/records.jsonl`
+// （同目录还有 selection.json / state.json / tools.json）。
 // 需求 §6.2：只记拦截事件（deny / ask / timeout / error），放行不记。
 // 同一文件里也记阶段一事件（kind: 'stage-one'），都只给人看。
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-import { logsDir } from './paths.ts';
+import { sessionDir } from '../reviewers/store.ts';
 import type { ReviewCallResult, ReviewMode, ReviewResult, Verdict } from '../judge/stage-two.ts';
 import type { ReviewSubject } from '../judge/stage-two.ts';
 
@@ -37,10 +38,9 @@ export interface JudgeRecord {
   raw?: string;
 }
 
-/** 判定日志路径（统一目录）。 */
+/** 判定记录文件：与该会话的其它文件同目录。 */
 export function judgeLogPath(sessionId: string): string {
-  const safeId = sessionId.replace(/[^\w.-]+/g, '_') || 'unknown';
-  return path.join(logsDir(), `judge-${safeId}.jsonl`);
+  return path.join(sessionDir(sessionId), 'records.jsonl');
 }
 
 async function appendLine(sessionId: string, payload: unknown): Promise<string> {

@@ -813,10 +813,10 @@ test('审查员接口返回可释放句柄（重载不留重复路由）', () =>
   assert.equal(disposed, 1);
 });
 
-test('审计日志路径固定在统一目录', () => {
+test('审计记录与该会话的其它文件同目录', () => {
   assert.equal(
     judgeLogPath('s 1'),
-    path.join(os.homedir(), '.dsh', 'dsh-team-aspect', 'logs', 'judge-s_1.jsonl'),
+    path.join(os.homedir(), '.dsh', 'dsh-team-aspect', 'sessions', 's_1', 'records.jsonl'),
   );
 });
 
