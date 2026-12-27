@@ -1,9 +1,9 @@
 // 「添加审查员」表单与它的零件：字段、折叠区、集合编辑器。
 
-import { describeTarget, describeTool, sameSpec } from './describe.ts';
+import { describeTarget, sameTarget } from './describe.ts';
 import { h, getReact } from './runtime.ts';
 import { TARGET_CHOICES } from './types.ts';
-import type { Draft, TargetSpec, TargetKind, ToolSpec } from './types.ts';
+import type { Draft, TargetSpec, TargetKind } from './types.ts';
 import type { ReactNode } from 'react';
 
 /** 一个带标签的字段。 */
@@ -190,7 +190,7 @@ export function ReviewerForm({
       onChange({ targetValue: '' });
       return;
     }
-    if (draft.targets.some((entry) => sameSpec(entry, spec))) {
+    if (draft.targets.some((entry) => sameTarget(entry, spec))) {
       onChange({ targetValue: '' });
       return;
     }
@@ -265,19 +265,17 @@ export function ReviewerForm({
           <Collapse
             title="工具审查"
             summary={
-              draft.tools.length === 0 ? '所有工具' : describeTool(draft.tools[0] as ToolSpec)
+              draft.toolPrompt.trim() ? `已填写（${draft.toolPrompt.trim().length} 字）` : '所有工具'
             }
           >
             <textarea
               className="dta-textarea"
               rows={2}
-              value={draft.toolValue}
-              placeholder="所有工具（输入工具名，留空表示任意）"
-              onChange={(event: { target: { value: string } }) => {
-                const value = event.target.value;
-                const pattern = value.trim();
-                onChange({ toolValue: value, tools: pattern ? [{ kind: 'name', pattern }] : [] });
-              }}
+              value={draft.toolPrompt}
+              placeholder="所有工具（可以用自然语言描述需要审查的工具类型）"
+              onChange={(event: { target: { value: string } }) =>
+                onChange({ toolPrompt: event.target.value })
+              }
             />
           </Collapse>
         </div>

@@ -2,7 +2,7 @@
 // 配弹窗式添加与删除确认。
 
 import { request } from './api.ts';
-import { describeTarget, describeTool } from './describe.ts';
+import { describeTarget } from './describe.ts';
 import { h, getReact } from './runtime.ts';
 import { EMPTY_DRAFT } from './types.ts';
 import type { Draft, Group, Reviewer } from './types.ts';
@@ -100,16 +100,13 @@ function ReviewerRow({
   onEdit: () => void;
   onDelete: () => void;
 }) {
-  const tools = reviewer.trigger.tools.length === 0 ? '任意工具' : reviewer.trigger.tools.map(describeTool).join(' + ');
   const targets = reviewer.targets.length === 0 ? '所有会话和成员' : reviewer.targets.map(describeTarget).join(' + ');
 
   return (
     <div className="dta-row">
       <div className="dta-row-main">
         <div className="dta-row-name">{reviewer.name}</div>
-        <div className="dta-row-sub">
-          {tools} · {targets}
-        </div>
+        <div className="dta-row-sub">{targets}</div>
       </div>
       <EnableSwitch
         checked={reviewer.enabled}
@@ -218,7 +215,7 @@ export function ManagementPage() {
             name: draft.name,
             purpose: draft.purpose,
             criteria: draft.criteria,
-            trigger: { tools: draft.tools },
+            toolPrompt: draft.toolPrompt,
             targets: draft.targets,
             enabled: draft.enabled,
           },
@@ -325,9 +322,8 @@ export function ManagementPage() {
     name: reviewer.name,
     purpose: reviewer.purpose,
     criteria: reviewer.criteria,
+    toolPrompt: reviewer.toolPrompt,
     enabled: reviewer.enabled,
-    tools: reviewer.trigger.tools,
-    toolValue: reviewer.trigger.tools[0]?.pattern ?? '',
     targets: reviewer.targets,
     targetKind: 'describe',
     targetValue: '',

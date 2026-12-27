@@ -1,8 +1,5 @@
 // 客户端的数据类型：与宿主 reviewers/model.ts 的形状保持一致。
 
-/** 工具审查条目：按工具名匹配。空集合表示"所有工具"。 */
-export type ToolSpec = { kind: 'name'; pattern: string };
-
 /** 目标对象条目。空集合表示"所有会话和成员"。 */
 export type TargetSpec =
   | { kind: 'all' }
@@ -19,7 +16,8 @@ export interface Reviewer {
   name: string;
   purpose: string;
   criteria: string;
-  trigger: { tools: ToolSpec[] };
+  /** 工具审查提示词：阶段一据此挑出要审的工具。 */
+  toolPrompt: string;
   targets: TargetSpec[];
   /** 所属审查组；缺省表示未分组。 */
   groupId?: string;
@@ -48,9 +46,9 @@ export interface Draft {
   name: string;
   purpose: string;
   criteria: string;
+  /** 工具审查提示词。 */
+  toolPrompt: string;
   enabled: boolean;
-  tools: ToolSpec[];
-  toolValue: string;
   targets: TargetSpec[];
   targetKind: TargetKind;
   targetValue: string;
@@ -60,9 +58,8 @@ export const EMPTY_DRAFT: Draft = {
   name: '',
   purpose: '',
   criteria: '',
+  toolPrompt: '',
   enabled: false,
-  tools: [],
-  toolValue: '',
   targets: [],
   targetKind: 'describe',
   targetValue: '',

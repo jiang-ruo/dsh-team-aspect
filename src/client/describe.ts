@@ -1,10 +1,6 @@
 // 条目的人话描述与等值判断。文案需与宿主 reviewers/model.ts 的对应函数一致。
 
-import type { TargetSpec, ToolSpec } from './types.ts';
-
-export function describeTool(spec: ToolSpec): string {
-  return `指定工具：${spec.pattern}`;
-}
+import type { TargetSpec } from './types.ts';
 
 export function describeTarget(spec: TargetSpec): string {
   if (spec.kind === 'all') return '所有会话和成员';
@@ -14,7 +10,7 @@ export function describeTarget(spec: TargetSpec): string {
   return `说明：${spec.text}`;
 }
 
-export function sameSpec(a: ToolSpec | TargetSpec, b: ToolSpec | TargetSpec): boolean {
+export function sameTarget(a: TargetSpec, b: TargetSpec): boolean {
   if (a.kind !== b.kind) return false;
   if (a.kind === 'name' && b.kind === 'name') return a.pattern === b.pattern;
   if (a.kind === 'describe' && b.kind === 'describe') return a.text === b.text;

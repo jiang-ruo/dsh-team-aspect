@@ -35,6 +35,11 @@ export function selectionsFile(): string {
   return path.join(configDir(), 'session-selections.json');
 }
 
+/** 会话状态文件路径（阶段一产物，程序读）。 */
+export function sessionStateFile(): string {
+  return path.join(configDir(), 'session-state.json');
+}
+
 /** 读全部审查员；任何异常都退化为空列表。 */
 export async function listReviewers(): Promise<Reviewer[]> {
   try {
@@ -193,7 +198,118 @@ export function setGroupEnabled(id: string, enabled: boolean): Promise<Group[]> 
   });
 }
 
-// --------------------------------------------------------------- 会话级选择 ---
+// --------------------------------------------------------------- 会话状态 ---
+
+/** 阶段一给某个审查员备好的东西（需求 §4A.5）。 */
+export interface ReviewerPrep {
+  /** 生成时的审查员定义签名：被编辑过就要重算。 */
+  reviewerSignature: string;
+  /** 生成时全局工具目录的条目数。目录只增不减，变大就说明出现了新工具。 */
+  preparedCatalogSize: number;
+  /** 生成/失败时的轮次：失败后要「再过十轮」才重试。 */
+  preparedTurn: number;
+  /** 生成/失败时所在的插件装载实例：换一次装载＝「会话下次激活」，失败可重试。 */
+  bootId: string;
+  /** 这个审查员要审的工具清单。 */
+  tools: string[];
+  status: 'ok' | 'failed';
+  error?: string;
+  preparedAt: string;
+}
+
+/** 提示词型目标：某成员是否纳入某审查员。 */
+export interface MemberVerdict {
+  include: boolean;
+  /** ok = 判出来了；failed = 判失败（本次按不纳入，后续重试）。 */
+  status: 'ok' | 'failed';
+  /** 判定时的轮次：失败后要「再过十轮」才重试。 */
+  turn: number;
+  /** 判定时所在的插件装载实例：换装载即视为「会话下次激活」。 */
+  bootId: string;
+  at: string;
+}
+
+/** 一个会话的阶段一产物。程序判断只读它，不读审计日志。 */
+export interface SessionState {
+  /** reviewerId → 准备结果。 */
+  reviewers: Record<string, ReviewerPrep>;
+  /** 提示词型目标：reviewerId → 成员 id → 结论。 */
+  members: Record<string, Record<string, MemberVerdict>>;
+}
+
+/** 读某会话的状态；没有记录返回空壳。 */
+export async function readSessionState(sessionId: string): Promise<SessionState> {
+  const empty: SessionState = { reviewers: {}, members: {} };
+  if (!sessionId) return empty;
+  try {
+    const parsed = JSON.parse(await readFile(sessionStateFile(), 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
+    const entry = (parsed as Record<string, unknown>)[sessionId];
+    if (!entry || typeof entry !== 'object') return empty;
+
+    const record = entry as Record<string, unknown>;
+    const reviewers: Record<string, ReviewerPrep> = {};
+    const rawReviewers = record.reviewers;
+    if (rawReviewers && typeof rawReviewers === 'object' && !Array.isArray(rawReviewers)) {
+      for (const [id, value] of Object.entries(rawReviewers as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object') continue;
+        const item = value as Record<string, unknown>;
+        reviewers[id] = {
+          reviewerSignature: typeof item.reviewerSignature === 'string' ? item.reviewerSignature : '',
+          preparedCatalogSize: typeof item.preparedCatalogSize === 'number' ? item.preparedCatalogSize : 0,
+          preparedTurn: typeof item.preparedTurn === 'number' ? item.preparedTurn : 0,
+          bootId: typeof item.bootId === 'string' ? item.bootId : '',
+          tools: stringList(item.tools),
+          status: item.status === 'ok' ? 'ok' : 'failed',
+          ...(typeof item.error === 'string' ? { error: item.error } : {}),
+          preparedAt: typeof item.preparedAt === 'string' ? item.preparedAt : new Date(0).toISOString(),
+        };
+      }
+    }
+
+    const members: Record<string, Record<string, MemberVerdict>> = {};
+    const rawMembers = record.members;
+    if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) {
+      for (const [reviewerId, value] of Object.entries(rawMembers as Record<string, unknown>)) {
+        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+        const verdicts: Record<string, MemberVerdict> = {};
+        for (const [memberId, verdict] of Object.entries(value as Record<string, unknown>)) {
+          if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict)) continue;
+          const item = verdict as Record<string, unknown>;
+          verdicts[memberId] = {
+            include: item.include === true,
+            status: item.status === 'ok' ? 'ok' : 'failed',
+            turn: typeof item.turn === 'number' ? item.turn : 0,
+            bootId: typeof item.bootId === 'string' ? item.bootId : '',
+            at: typeof item.at === 'string' ? item.at : new Date(0).toISOString(),
+          };
+        }
+        members[reviewerId] = verdicts;
+      }
+    }
+
+    return { reviewers, members };
+  } catch {
+    return empty;
+  }
+}
+
+/** 写某会话的状态（按 sessionId 覆盖）。 */
+export function writeSessionState(sessionId: string, state: SessionState): Promise<void> {
+  return serialized(async () => {
+    let map: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(await readFile(sessionStateFile(), 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        map = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 首次写入
+    }
+    map[sessionId] = state;
+    await persistJson(sessionStateFile(), map);
+  });
+}
 
 /** 把任意输入收拾成去重后的字符串数组。 */
 function stringList(value: unknown): string[] {

@@ -1,17 +1,14 @@
 // 审查员（reviewer）的数据模型与匹配规则。
 //
-// 两处范围的写法：
-//   trigger.tools  触发工具：按工具名匹配；空集合 = 任意工具。
-//   targets        目标 agent：所有 agent / 主 agent / 所有子 agent / 按名字 /
-//                  按自然语言描述；空集合 = 任意 agent。
+// 字段（需求 §5.1）：
+//   purpose / criteria  用户写的意图与判定条件
+//   toolPrompt          工具审查提示词：阶段一据此 + 当前工具列表，让 LLM 得出
+//                       「这个审查员要审哪些工具」
+//   targets             目标 agent：所有 / 主 agent / 所有子 agent / 按名字 /
+//                       按自然语言描述（后者由阶段一判成员纳入）
 //
-// 同步层只下能确定的结论：工具名与目标名匹配出 yes/no；目标里的自然语言条目
-// 返回 defer，由判定器结合当前 agent 身份裁决。
-//
-// 名字匹配：忽略大小写的子串。
-
-/** 触发工具条目：按工具名匹配。 */
-export type ToolSpec = { kind: 'name'; pattern: string };
+// 同步层只下能确定的结论：目标名字匹配出 yes/no；自然语言条目交给阶段一裁决。
+// 工具筛选**不在这里**：它读阶段一生成的工具清单（见 session state）。
 
 /** 目标范围条目。 */
 export type TargetSpec =
@@ -21,19 +18,14 @@ export type TargetSpec =
   | { kind: 'name'; pattern: string }
   | { kind: 'describe'; text: string };
 
-/** 触发条件：工具集合；空集合表示任意工具。 */
-export interface ReviewerTrigger {
-  /** 工具集合；空集合表示任意工具。 */
-  tools: ToolSpec[];
-}
-
 /** 一条审查员配置。 */
 export interface Reviewer {
   id: string;
   name: string;
   purpose: string;
   criteria: string;
-  trigger: ReviewerTrigger;
+  /** 工具审查提示词：阶段一用它决定这个审查员要审哪些工具。 */
+  toolPrompt: string;
   /** 目标范围集合；空集合等于「所有 agent」。 */
   targets: TargetSpec[];
   /** 所属审查组；缺省表示未分组，独立生效。 */
@@ -131,7 +123,8 @@ export interface ReviewerInput {
   name: string;
   purpose: string;
   criteria: string;
-  trigger: ReviewerTrigger;
+  /** 工具审查提示词。 */
+  toolPrompt: string;
   targets: TargetSpec[];
   /** 所属审查组；缺省表示未分组。 */
   groupId?: string;
@@ -152,18 +145,6 @@ export type MatchResult = 'yes' | 'no' | 'defer';
 
 function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : '';
-}
-
-/** 解析工具条目；无法识别返回 undefined。 */
-export function parseToolSpec(raw: unknown): ToolSpec | undefined {
-  if (!raw || typeof raw !== 'object') return undefined;
-  const record = raw as Record<string, unknown>;
-  const kind = asString(record.kind);
-  if (kind === 'name') {
-    const pattern = typeof record.pattern === 'string' ? record.pattern.trim() : '';
-    return pattern ? { kind: 'name', pattern } : undefined;
-  }
-  return undefined;
 }
 
 /** 解析目标条目；无法识别返回 undefined。 */
@@ -198,16 +179,8 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
   const criteria = asString(record.criteria);
   if (!criteria) return { ok: false, error: '判定条件不能为空' };
 
-  const triggerRaw = (record.trigger ?? {}) as Record<string, unknown>;
-
-  const tools: ToolSpec[] = [];
-  if (Array.isArray(triggerRaw.tools)) {
-    for (const entry of triggerRaw.tools) {
-      const spec = parseToolSpec(entry);
-      if (!spec) return { ok: false, error: '触发工具里有无法识别的条目' };
-      tools.push(spec);
-    }
-  }
+  // 工具审查提示词可空：为空表示「所有工具都要审」。
+  const toolPrompt = asString(record.toolPrompt);
 
   const targetsRaw = Array.isArray(record.targets) ? record.targets : [];
   const targets: TargetSpec[] = [];
@@ -225,7 +198,7 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
       name,
       purpose,
       criteria,
-      trigger: { tools },
+      toolPrompt,
       // 「所有」是默认值：不落盘成条目，空集合即代表它。
       targets: targets.filter((spec) => spec.kind !== 'all'),
       ...(groupId ? { groupId } : {}),
@@ -269,63 +242,63 @@ export function matchName(pattern: string, candidate: string): boolean {
   return candidate.toLowerCase().includes(pattern.toLowerCase());
 }
 
-/** 工具集合是否命中：空集合表示任意工具。 */
-export function matchTools(tools: readonly ToolSpec[], toolName: string): boolean {
-  if (tools.length === 0) return true;
-
-  return tools.some((spec) => matchName(spec.pattern, toolName));
-}
-
-/** 单个目标条目的匹配结论。 */
-export function matchTargetSpec(spec: TargetSpec, identity: AgentIdentity): MatchResult {
+/**
+ * 单个目标条目的匹配结论。
+ * 提示词型（describe）不再"待判定"：结论由阶段一判好并缓存，这里只查结果；
+ * 还没判过就先当不命中（阶段一会在本次调用前把它补上）。
+ */
+export function matchTargetSpec(
+  spec: TargetSpec,
+  identity: AgentIdentity,
+  memberVerdicts?: Record<string, boolean>,
+): MatchResult {
   if (spec.kind === 'all') return 'yes';
   if (spec.kind === 'root') return identity.kind === 'root' ? 'yes' : 'no';
   if (spec.kind === 'subagents') return identity.kind === 'subagent' ? 'yes' : 'no';
-  if (spec.kind === 'describe') return 'defer';
+  if (spec.kind === 'describe') return memberVerdicts?.[identity.id] === true ? 'yes' : 'no';
 
   // name：对显示名（含 agent-teams 的 <team>:<member> 组合标签）与会话 id 都试一遍
   const candidates = [identity.label ?? '', identity.id].filter((value) => value.length > 0);
   return candidates.some((candidate) => matchName(spec.pattern, candidate)) ? 'yes' : 'no';
 }
 
-/** 目标范围集合的匹配结论：任一条目为 yes 即命中；只有 defer 时标记「待判定」。 */
+/** 目标范围集合是否命中：任一条目命中即算。空集合 = 所有 agent。 */
 export function matchTargets(
   targets: readonly TargetSpec[],
   identity: AgentIdentity,
-): { matched: boolean; deferred: boolean } {
-  if (targets.length === 0) return { matched: true, deferred: false };
-
-  let deferred = false;
-  for (const spec of targets) {
-    const result = matchTargetSpec(spec, identity);
-    if (result === 'yes') return { matched: true, deferred: false };
-    if (result === 'defer') deferred = true;
-  }
-  return { matched: deferred, deferred };
+  memberVerdicts?: Record<string, boolean>,
+): boolean {
+  if (targets.length === 0) return true;
+  return targets.some((spec) => matchTargetSpec(spec, identity, memberVerdicts) === 'yes');
 }
 
-/** 命中的审查员及其是否需要判定器裁决「工具/目标是否适用」。 */
+/** 命中的审查员。 */
 export interface ReviewerMatch {
   reviewer: Reviewer;
-  /** 目标范围里有自然语言描述时，由判定器裁决目标是否适用。 */
-  deferred: boolean;
 }
 
-/** 从配置里挑出这次调用命中的、已启用的审查员。 */
+/** 阶段一交给阶段二的筛选用料。 */
+export interface ReviewerFilter {
+  /** reviewerId → 该审查员要审的工具清单。 */
+  toolLists: ReadonlyMap<string, readonly string[]>;
+  /** reviewerId → 成员 id → 是否纳入（提示词型目标的结论）。 */
+  memberVerdicts: ReadonlyMap<string, Record<string, boolean>>;
+}
+
 /**
- * 从配置里挑出这次调用命中的、已启用的审查员。
+ * 从配置里挑出这次调用命中的审查员（阶段二 §4A.3 的同步筛选，不调模型）。
  *
  * 生效范围分两档：
  * - 会话没有单独设置（selection 为 undefined）：按全局启用状态（审查员 + 所属组）。
- * - 会话有设置：以会话选择为准——会话勾选就是本会话的最终决定，
- *   全局开关只作为默认值（新建的审查员默认不启用，避免突然生效）。
+ * - 会话有设置：以会话选择为准，全局开关只作默认值。
  */
 export function activeReviewers(
   reviewers: readonly Reviewer[],
-  call: { name: string; arguments?: unknown },
+  call: { name: string },
   identity: AgentIdentity,
   groups: readonly Group[] = [],
   selection?: SessionSelection,
+  filter?: ReviewerFilter,
 ): ReviewerMatch[] {
   const matches: ReviewerMatch[] = [];
 
@@ -335,21 +308,17 @@ export function activeReviewers(
     } else if (!isReviewerActive(reviewer, groups)) {
       continue;
     }
-    if (!matchTools(reviewer.trigger.tools, call.name)) continue;
 
-    const target = matchTargets(reviewer.targets, identity);
-    if (!target.matched) continue;
+    // 工具必须在阶段一的清单里：没准备过的审查员不参与判定。
+    const tools = filter?.toolLists.get(reviewer.id);
+    if (!tools || !tools.includes(call.name)) continue;
 
-    matches.push({ reviewer, deferred: target.deferred });
+    if (!matchTargets(reviewer.targets, identity, filter?.memberVerdicts.get(reviewer.id))) continue;
+
+    matches.push({ reviewer });
   }
 
   return matches;
-}
-
-/** 把工具集合渲染成可读文本（给判定提示词与列表 UI 用）。 */
-export function describeTools(tools: readonly ToolSpec[]): string {
-  if (tools.length === 0) return '所有工具';
-  return tools.map((spec) => `指定工具：${spec.pattern}`).join(' + ');
 }
 
 /** 把目标范围渲染成可读文本（给判定提示词与列表 UI 用）。 */
@@ -374,11 +343,6 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
   const name = asString(record.name);
   if (!id || !name) return undefined;
 
-  const triggerRaw = (record.trigger ?? {}) as Record<string, unknown>;
-  const tools: ToolSpec[] = Array.isArray(triggerRaw.tools)
-    ? triggerRaw.tools.map(parseToolSpec).filter((spec): spec is ToolSpec => spec !== undefined)
-    : [];
-
   const targets: TargetSpec[] = Array.isArray(record.targets)
     ? record.targets.map(parseTargetSpec).filter((spec): spec is TargetSpec => spec !== undefined)
     : [];
@@ -388,7 +352,7 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     name,
     purpose: typeof record.purpose === 'string' ? record.purpose : '',
     criteria: typeof record.criteria === 'string' ? record.criteria : '',
-    trigger: { tools },
+    toolPrompt: typeof record.toolPrompt === 'string' ? record.toolPrompt : '',
     // 「所有」是默认值：不落盘成条目，空集合即代表它。
     targets: targets.filter((spec) => spec.kind !== 'all'),
     ...(asString(record.groupId) ? { groupId: asString(record.groupId) } : {}),

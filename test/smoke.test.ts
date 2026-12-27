@@ -15,28 +15,44 @@ import { apply, name } from '../src/index.ts';
 import {
   activeReviewers,
   applyGroupMembership,
-  describeTools,
   describeTargets,
   isReviewerActive,
   isSelectedInSession,
   matchName,
   matchTargets,
-  matchTools,
   normalizeGroup,
   parseGroupInput,
   parseReviewerInput,
 } from '../src/reviewers/model.ts';
 import type { AgentIdentity, Group, Reviewer } from '../src/reviewers/model.ts';
 import { registerReviewerRoutes, REVIEWERS_PATH } from '../src/api/reviewers.ts';
-import { collectSnapshot, truncate } from '../src/context/collect.ts';
-import type { SessionLike } from '../src/context/collect.ts';
 import { isHumanMessage, readStash, stashPreStep, textOfMessage } from '../src/context/store.ts';
-import { snapshotLogPath } from '../src/audit/snapshot-log.ts';
+import {
+  beginTurn,
+  materialOf,
+  noteCall,
+  noteReasoning,
+  noteReply,
+  noteResult,
+  resetTurn,
+} from '../src/context/turn.ts';
 import { judgeLogPath } from '../src/audit/judge-log.ts';
-import { buildJudgePrompt, formatDenyReason, parseJudgeOutput } from '../src/judge/prompt.ts';
-import { callJudge, pickReasoningEffort, resolveReasoningEffort } from '../src/judge/call.ts';
-import type { LlmLike } from '../src/judge/call.ts';
-import type { JudgeInputSnapshot } from '../src/context/collect.ts';
+import { hasNewTools, parseToolListOutput, reviewerSignature } from '../src/judge/stage-one.ts';
+import type { ToolCatalogEntry } from '../src/judge/stage-one.ts';
+import { prepareReviewers } from '../src/prepare.ts';
+import { bumpEpoch, currentEpoch } from '../src/state-epoch.ts';
+import type { SessionState } from '../src/reviewers/store.ts';
+import {
+  buildReviewPrompt,
+  formatBlock,
+  mergeReview,
+  parseReviewOutput,
+  runReview,
+} from '../src/judge/stage-two.ts';
+import { pickReasoningEffort, resolveReasoningEffort } from '../src/judge/llm.ts';
+import type { LlmLike } from '../src/judge/llm.ts';
+import { beginCall, callKey, forgetAsk, markDenied, markReviewed, rememberAsk, resetSession } from '../src/judge/pending.ts';
+import type { ReviewerFilter } from '../src/reviewers/model.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
@@ -110,6 +126,11 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
         return undefined;
       },
     },
+    tools: {
+      getAll() {
+        return [];
+      },
+    },
     effect(fn) {
       fn();
     },
@@ -121,35 +142,39 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
 
   assert.equal(lines.length, 1);
   assert.match(lines[0] ?? '', /host applied/);
-  assert.deepEqual(registered, ['agent/pre-step', 'tools/pre-execute']);
+  assert.deepEqual(registered, ['agent/pre-step', 'tools/pre-execute', 'llm/stream', 'tools/result']);
   assert.deepEqual(routes, [REVIEWERS_PATH]);
 });
 
-test('审查员输入校验：名称/目的/判定条件必填，触发条件有默认值', () => {
-  const bad = parseReviewerInput({ name: '', purpose: 'x', criteria: 'y' });
+test('审查员输入校验：名称/目的/判定条件必填，工具审查提示词可空', () => {
+  const bad = parseReviewerInput({ name: '', purpose: 'x', criteria: 'y', toolPrompt: 'z' });
   assert.equal(bad.ok, false);
 
-  const ok = parseReviewerInput({ name: '日志守卫', purpose: '不要动旧日志', criteria: '删除 .log 文件算违反' });
+  const noToolPrompt = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c' });
+  assert.equal(noToolPrompt.ok, true, '工具审查提示词可空（＝所有工具）');
+  if (noToolPrompt.ok) assert.equal(noToolPrompt.value.toolPrompt, '');
+
+  const ok = parseReviewerInput({
+    name: '日志守卫',
+    purpose: '不要动旧日志',
+    criteria: '删除 .log 文件算违反',
+    toolPrompt: '会写文件或执行命令的工具',
+  });
   assert.equal(ok.ok, true);
   if (!ok.ok) return;
-  assert.deepEqual(ok.value.trigger.tools, []);
   assert.deepEqual(ok.value.targets, []);
   assert.equal(ok.value.enabled, false); // 默认不启用
 
   // 「所有」是默认值，不落盘成条目
-  const withAll = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c', targets: [{ kind: 'all' }, { kind: 'root' }] });
+  const withAll = parseReviewerInput({
+    name: 'n',
+    purpose: 'p',
+    criteria: 'c',
+    toolPrompt: 't',
+    targets: [{ kind: 'all' }, { kind: 'root' }],
+  });
   assert.equal(withAll.ok, true);
   if (withAll.ok) assert.deepEqual(withAll.value.targets, [{ kind: 'root' }]);
-});
-
-test('触发工具集合：空集合=所有工具，只按工具名匹配', () => {
-  assert.equal(matchTools([], 'pwsh'), true);
-  assert.equal(matchTools([{ kind: 'name', pattern: 'pwsh' }], 'pwsh'), true);
-  assert.equal(matchTools([{ kind: 'name', pattern: 'PW' }], 'pwsh'), true);
-  assert.equal(matchTools([{ kind: 'name', pattern: 'read' }], 'pwsh'), false);
-  assert.equal(matchTools([{ kind: 'name', pattern: 'read' }, { kind: 'name', pattern: 'pwsh' }], 'pwsh'), true);
-  assert.equal(describeTools([]), '所有工具');
-  assert.equal(describeTools([{ kind: 'name', pattern: 'pwsh' }]), '指定工具：pwsh');
 });
 
 test('名字匹配是纯子串，忽略大小写，不做通配或正则', () => {
@@ -160,42 +185,326 @@ test('名字匹配是纯子串，忽略大小写，不做通配或正则', () =>
   assert.equal(matchName('tester', 'agent-teams:t1:reviewer-a'), false);
 });
 
-test('目标范围是集合：主 agent + 指定子 agent 可叠加，描述类条目待判定', () => {
+test('目标范围是集合：任一条目命中即可，描述类条目查阶段一的纳入结论', () => {
   const root: AgentIdentity = { kind: 'root', id: 'root-1' };
   const member: AgentIdentity = { kind: 'subagent', id: 's-1', label: 'agent-teams:t1:tester' };
 
-  assert.deepEqual(matchTargets([], root), { matched: true, deferred: false });
-  assert.deepEqual(matchTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }], root), {
-    matched: true,
-    deferred: false,
-  });
-  assert.deepEqual(matchTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }], member), {
-    matched: true,
-    deferred: false,
-  });
-  assert.deepEqual(matchTargets([{ kind: 'root' }], member), { matched: false, deferred: false });
-  assert.deepEqual(matchTargets([{ kind: 'subagents' }], member), { matched: true, deferred: false });
-  assert.deepEqual(matchTargets([{ kind: 'describe', text: '负责写测试的成员' }], member), {
-    matched: true,
-    deferred: true,
-  });
-  assert.deepEqual(matchTargets([{ kind: 'root' }, { kind: 'describe', text: 'x' }], member), {
-    matched: true,
-    deferred: true,
-  });
+  assert.equal(matchTargets([], root), true);
+  assert.equal(matchTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }], root), true);
+  assert.equal(matchTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }], member), true);
+  assert.equal(matchTargets([{ kind: 'root' }], member), false);
+  assert.equal(matchTargets([{ kind: 'subagents' }], member), true);
+
+  // 提示词型：结论来自阶段一缓存，纳入才算命中；没有结论当不命中
+  const describeOnly = [{ kind: 'describe' as const, text: '负责写测试的成员' }];
+  assert.equal(matchTargets(describeOnly, member), false, '还没判过 → 不命中');
+  assert.equal(matchTargets(describeOnly, member, { 's-1': true }), true);
+  assert.equal(matchTargets(describeOnly, member, { 's-1': false }), false);
+
   assert.equal(
     describeTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }]),
     '主会话 + 指定成员：tester',
   );
 });
 
-test('审查员命中：启用 + 触发 + 目标三者都满足', () => {
+/** 阶段一产物：给这些审查员各准备一份含 pwsh 的工具清单。 */
+const filterFor = (...ids: string[]): ReviewerFilter => ({
+  toolLists: new Map(ids.map((id) => [id, ['pwsh']] as const)),
+  memberVerdicts: new Map(),
+});
+
+const CATALOG: ToolCatalogEntry[] = [
+  { name: 'pwsh', description: '执行 PowerShell 命令' },
+  { name: 'read', description: '读取文件' },
+  { name: 'write', description: '写入文件' },
+];
+
+const stageOneReviewer = (over: Partial<Reviewer> = {}): Reviewer => ({
+  id: 'r1',
+  name: '命令守卫',
+  purpose: '不许执行危险命令',
+  criteria: '删除或越界写入算违反',
+  toolPrompt: '会执行命令或写文件的工具',
+  targets: [],
+  enabled: true,
+  createdAt: '2026-12-26T00:00:00.000Z',
+  ...over,
+});
+
+/** 只会回答「挑 pwsh」的假模型。 */
+function toolListLlm(picked = '["pwsh"]'): LlmLike {
+  return {
+    async *stream() {
+      yield { type: 'text-delta', text: `{"tools":${picked}}` };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+}
+
+const emptyState = (): SessionState => ({ reviewers: {}, members: {} });
+
+
+
+test('配置版本号：写配置后递增，用于失效「本轮已准备」', () => {
+  const before = currentEpoch();
+  bumpEpoch();
+  assert.equal(currentEpoch(), before + 1);
+});
+
+test('阶段一：清单解析只保留存在的工具名', () => {
+  const available = new Set(['pwsh', 'read']);
+  assert.deepEqual(parseToolListOutput('{"tools":["pwsh","ghost","pwsh"]}', available), ['pwsh']);
+  assert.deepEqual(parseToolListOutput('```json\n{"tools":["read"]}\n```', available), ['read']);
+  assert.equal(parseToolListOutput('not json', available), undefined);
+});
+
+test('阶段一：只看「出现没见过的工具名」才重算，删工具不算', () => {
+  assert.equal(hasNewTools(['pwsh', 'read'], CATALOG.slice(0, 2)), false, '同一批工具不算新增');
+  assert.equal(hasNewTools(['pwsh', 'read', 'write'], CATALOG.slice(0, 2)), false, '删掉工具不触发重算');
+  assert.equal(hasNewTools(['pwsh', 'read'], CATALOG), true, '出现 write 这样的新工具才重算');
+  // 同名工具删了再加：名字以前见过 → 不算新
+  assert.equal(hasNewTools(['pwsh', 'read', 'write'], CATALOG), false);
+});
+
+test('阶段一：审查员签名只对实质字段变化敏感，改名不算', () => {
+  assert.equal(reviewerSignature(stageOneReviewer()), reviewerSignature(stageOneReviewer({ name: '改名了' })));
+  assert.notEqual(
+    reviewerSignature(stageOneReviewer()),
+    reviewerSignature(stageOneReviewer({ toolPrompt: '只看只读查询' })),
+  );
+});
+
+test('阶段一：首次生成 → 复用 → 新工具出现才重算', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const base = { llm, route: { provider: 'p', model: 'm' }, reviewers: [stageOneReviewer()] };
+
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, state: emptyState() });
+  assert.equal(calls, 1);
+  assert.equal(first.changed, true);
+  assert.deepEqual(first.toolLists.get('r1'), ['pwsh']);
+  assert.equal(first.state.reviewers.r1?.status, 'ok');
+  assert.equal(first.state.reviewers.r1?.preparedCatalogSize, CATALOG.length);
+  assert.equal(first.events[0]?.reason, 'new');
+
+  const second = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, state: first.state });
+  assert.equal(calls, 1, '没新增工具就复用');
+  assert.equal(second.changed, false);
+
+  const removed = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG.slice(0, 2), state: first.state });
+  assert.equal(calls, 1, '删工具不重算');
+  assert.equal(removed.changed, false);
+
+  const added = await prepareReviewers({
+    ...base,
+    bootId: 'boot-1',
+    catalog: [...CATALOG, { name: 'delete', description: '删除文件' }],
+    state: first.state,
+  });
+  assert.equal(calls, 2);
+  assert.equal(added.events[0]?.reason, 'new-tools');
+});
+
+test('阶段一：失败后要「再走过十轮」才重试', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      throw new Error('provider down');
+    },
+  };
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer()],
+    catalog: CATALOG,
+  };
+
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState(), turn: 1 });
+  assert.equal(first.state.reviewers.r1?.status, 'failed');
+  assert.equal(first.toolLists.size, 0, '失败的审查员不参与判定');
+  assert.equal(first.events[0]?.kind, 'failure');
+
+  // 第 5 轮：还没到十轮，不重试
+  const early = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state, turn: 5 });
+  assert.equal(calls, 1, '未满十轮不重试');
+  assert.equal(early.changed, false);
+
+  // 第 11 轮：满十轮，重试
+  const retry = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state, turn: 11 });
+  assert.equal(calls, 2, '满十轮后重试');
+  assert.equal(retry.events[0]?.reason, 'retry');
+});
+
+test('阶段一：换一次装载（会话下次激活）也重试失败项', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      throw new Error('provider down');
+    },
+  };
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer()],
+    catalog: CATALOG,
+  };
+
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState(), turn: 3 });
+  assert.equal(first.state.reviewers.r1?.status, 'failed');
+
+  // 同一次装载、下一轮：还没到十轮，不重试
+  const sameBoot = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state, turn: 4 });
+  assert.equal(calls, 1);
+  assert.equal(sameBoot.changed, false);
+
+  // 重新装载（bootId 变了）＝ 会话下次激活 → 重试一次
+  const nextBoot = await prepareReviewers({ ...base, bootId: 'boot-2', state: first.state, turn: 4 });
+  assert.equal(calls, 2);
+  assert.equal(nextBoot.events[0]?.reason, 'retry');
+});
+
+test('阶段一：模型返回空清单按失败处理', async () => {
+  const result = await prepareReviewers({
+    llm: {
+      async *stream() {
+        yield { type: 'text-delta', text: '{"tools":[]}' };
+        yield { type: 'finish', reason: { kind: 'stop' } };
+      },
+    },
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer()],
+    bootId: 'boot-1',
+    catalog: CATALOG,
+    state: emptyState(),
+  });
+  assert.equal(result.state.reviewers.r1?.status, 'failed');
+  assert.match(result.state.reviewers.r1?.error ?? '', /未挑出任何工具/);
+});
+
+test('阶段一：提示词型目标的成员纳入只判一次并缓存', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      yield { type: 'text-delta', text: '{"tools":["pwsh"],"include":true}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const reviewer = stageOneReviewer({ targets: [{ kind: 'describe', text: '负责写测试的成员' }] });
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [reviewer],
+    catalog: CATALOG,
+    identity: { kind: 'subagent' as const, id: 'child-1', label: 'agent-teams:t1:tester' },
+  };
+
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState() });
+  assert.equal(calls, 2, '一次生成清单 + 一次判成员');
+  assert.equal(first.memberVerdicts.get('r1')?.['child-1'], true);
+  assert.ok(first.events.some((event) => event.kind === 'member-verdict'));
+
+  const again = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state });
+  assert.equal(calls, 2, '同一成员不重复判');
+  assert.equal(again.changed, false);
+});
+
+test('阶段一：工具审查提示词为空 → 所有工具都要审，且不问模型', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      throw new Error('不该被调用');
+    },
+  };
+
+  const result = await prepareReviewers({
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer({ toolPrompt: '' })],
+    bootId: 'boot-1',
+    catalog: CATALOG,
+    state: emptyState(),
+  });
+
+  assert.equal(calls, 0, '空提示词不该请求模型');
+  assert.deepEqual(result.toolLists.get('r1'), ['pwsh', 'read', 'write']);
+  assert.equal(result.state.reviewers.r1?.status, 'ok');
+});
+
+test('阶段一：成员纳入判不出来 → 不纳入并标记失败，十轮后再试', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      throw new Error('provider down');
+    },
+  };
+  const reviewer = stageOneReviewer({ targets: [{ kind: 'describe', text: '负责写测试的成员' }] });
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [reviewer],
+    catalog: CATALOG,
+    identity: { kind: 'subagent' as const, id: 'child-1', label: 'tester' },
+  };
+
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState(), turn: 1 });
+  const verdict = first.state.members.r1?.['child-1'];
+  assert.equal(verdict?.status, 'failed');
+  assert.equal(verdict?.include, false);
+  assert.equal(first.memberVerdicts.get('r1')?.['child-1'], false, '判不出来按不纳入');
+
+  const early = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state, turn: 6 });
+  assert.equal(calls, 2, '未满十轮不重试（首次两次都失败）');
+  assert.equal(early.state.members.r1?.['child-1']?.status, 'failed');
+
+  await prepareReviewers({ ...base, bootId: 'boot-1', state: early.state, turn: 12 });
+  assert.ok(calls >= 4, '满十轮后再判一次');
+});
+
+test('阶段一：提示词型目标对主会话也要判一次', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      yield { type: 'text-delta', text: '{"tools":["pwsh"],"include":false}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const reviewer = stageOneReviewer({ targets: [{ kind: 'describe', text: '只审测试成员，不审主会话' }] });
+
+  const result = await prepareReviewers({
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [reviewer],
+    bootId: 'boot-1',
+    catalog: CATALOG,
+    state: emptyState(),
+    identity: { kind: 'root', id: 'root-1' },
+  });
+
+  assert.equal(calls, 2, '主会话也要单独判一次');
+  assert.equal(result.state.members.r1?.['root-1']?.status, 'ok');
+  assert.equal(result.state.members.r1?.['root-1']?.include, false);
+  assert.equal(result.memberVerdicts.get('r1')?.['root-1'], false, '模型说不审主会话 → 不纳入');
+});
+
+test('审查员命中：会话生效 + 工具清单 + 目标三者都满足', () => {
   const reviewer: Reviewer = {
     id: 'r1',
     name: '日志守卫',
     purpose: '不要动旧日志',
     criteria: '删除 .log 算违反',
-    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    toolPrompt: '会执行命令或写文件的工具',
     targets: [{ kind: 'all' }],
     enabled: true,
     createdAt: '2026-12-26T00:00:00.000Z',
@@ -203,10 +512,20 @@ test('审查员命中：启用 + 触发 + 目标三者都满足', () => {
   const call = { name: 'pwsh', arguments: { command: 'Get-ChildItem' } };
   const root: AgentIdentity = { kind: 'root', id: 'root-1' };
 
-  assert.equal(activeReviewers([reviewer], call, root).length, 1);
-  assert.equal(activeReviewers([{ ...reviewer, enabled: false }], call, root).length, 0);
-  assert.equal(activeReviewers([{ ...reviewer, targets: [{ kind: 'subagents' }] }], call, root).length, 0);
-  assert.equal(activeReviewers([reviewer], { name: 'read' }, root).length, 0);
+  assert.equal(activeReviewers([reviewer], call, root, [], undefined, filterFor('r1')).length, 1);
+  assert.equal(
+    activeReviewers([{ ...reviewer, enabled: false }], call, root, [], undefined, filterFor('r1')).length,
+    0,
+  );
+  assert.equal(
+    activeReviewers([{ ...reviewer, targets: [{ kind: 'subagents' }] }], call, root, [], undefined, filterFor('r1'))
+      .length,
+    0,
+  );
+  // 工具不在阶段一清单里 → 不命中
+  assert.equal(activeReviewers([reviewer], { name: 'read' }, root, [], undefined, filterFor('r1')).length, 0);
+  // 还没准备过（没有清单） → 不参与判定
+  assert.equal(activeReviewers([reviewer], call, root).length, 0);
 });
 
 test('审查组：组停用时组内成员整体失效，未分组独立生效', () => {
@@ -216,7 +535,7 @@ test('审查组：组停用时组内成员整体失效，未分组独立生效',
     name: '日志守卫',
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [] },
+    toolPrompt: '任意工具',
     targets: [],
     groupId: 'g1',
     enabled: true,
@@ -239,7 +558,7 @@ test('审查组：activeReviewers 过滤掉停用组的成员', () => {
     name: '日志守卫',
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
     groupId: 'g1',
     enabled: true,
@@ -248,8 +567,12 @@ test('审查组：activeReviewers 过滤掉停用组的成员', () => {
   const call = { name: 'pwsh', arguments: {} };
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
 
-  assert.equal(activeReviewers([reviewer], call, rootIdentity, [group]).length, 0);
-  assert.equal(activeReviewers([reviewer], call, rootIdentity, [{ ...group, enabled: true }]).length, 1);
+  assert.equal(activeReviewers([reviewer], call, rootIdentity, [group], undefined, filterFor('r1')).length, 0);
+  assert.equal(
+    activeReviewers([reviewer], call, rootIdentity, [{ ...group, enabled: true }], undefined, filterFor('r1'))
+      .length,
+    1,
+  );
 });
 
 test('组拉人：选中的移入本组，取消的移出，别的组不受影响', () => {
@@ -258,7 +581,7 @@ test('组拉人：选中的移入本组，取消的移出，别的组不受影�
     name: id,
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [] },
+    toolPrompt: '任意工具',
     targets: [],
     ...(groupId ? { groupId } : {}),
     enabled: true,
@@ -284,7 +607,7 @@ test('会话级选择：审查组与审查员可混选，未设置的会话全�
     name: id,
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
     ...(groupId ? { groupId } : {}),
     enabled: true,
@@ -311,7 +634,14 @@ test('会话级选择：审查组与审查员可混选，未设置的会话全�
 
   // 闸门层面同样生效
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
-  const matched = activeReviewers([inGroup1, inGroup2, standalone], { name: 'pwsh' }, rootIdentity, [], selection);
+  const matched = activeReviewers(
+    [inGroup1, inGroup2, standalone],
+    { name: 'pwsh' },
+    rootIdentity,
+    [],
+    selection,
+    filterFor('r1', 'r2', 'r3'),
+  );
   assert.deepEqual(matched.map((entry) => entry.reviewer.id), ['r1', 'r3']);
 });
 
@@ -321,7 +651,7 @@ test('排除优先于单个选中：同时出现时按排除处理', () => {
     name: 'r1',
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [] },
+    toolPrompt: '任意工具',
     targets: [],
     groupId: 'g1',
     enabled: true,
@@ -339,7 +669,7 @@ test('会话选择优先于全局开关：全局停用的审查员在会话里�
     name: 'r1',
     purpose: 'p',
     criteria: 'c',
-    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
     enabled: false,
     createdAt: '2026-12-26T00:00:00.000Z',
@@ -347,8 +677,15 @@ test('会话选择优先于全局开关：全局停用的审查员在会话里�
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
   const selection = { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: [] };
 
-  assert.equal(activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, [], selection).length, 1);
-  assert.equal(activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, []).length, 0, '无会话设置时仍按全局停用');
+  assert.equal(
+    activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, [], selection, filterFor('r1')).length,
+    1,
+  );
+  assert.equal(
+    activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, [], undefined, filterFor('r1')).length,
+    0,
+    '无会话设置时仍按全局停用',
+  );
 });
 
 test('审查组输入校验与归一化：组名必填、默认不启用', () => {  assert.equal(parseGroupInput({ name: '' }).ok, false);
@@ -425,227 +762,177 @@ test('审查员接口返回可释放句柄（重载不留重复路由）', () =>
   assert.equal(disposed, 1);
 });
 
-function snapshotFixture(): JudgeInputSnapshot {
-  return {
-    at: '2026-12-26T00:00:00.000Z',
-    sessionId: 'session-1',
-    cwd: 'E:\\ws',
-    agentId: 'agent-1',
-    agentKind: 'root',
-    turn: 2,
-    step: 1,
-    userTexts: ['跑一下测试闸门'],
-    thinking: '用户在验证闸门',
-    reply: '好，我来跑。',
-    priorToolCalls: [{ name: 'read', arguments: '{"path":"a"}', outcome: 'ok' }],
-    call: { name: 'pwsh', arguments: '{"command":"Remove-Item old.log"}' },
-  };
-}
-
-const REVIEWER_FIXTURE = {
-  id: 'r1',
-  name: '日志守卫',
-  purpose: '不要动旧日志',
-  criteria: '删除 .log 文件算违反',
-} as const;
-
-test('消息文本抽取只认 text 块，真人输入按 source.kind 判定', () => {
-  const human = {
-    role: 'user',
-    source: { kind: 'user' },
-    content: [
-      { type: 'text', text: '帮我删掉旧日志' },
-      { type: 'image', attachment: {} },
-    ],
-  };
-  assert.equal(textOfMessage(human), '帮我删掉旧日志');
-  assert.equal(isHumanMessage(human), true);
-  assert.equal(isHumanMessage({ role: 'user', source: { kind: 'context' }, content: [] }), false);
-  assert.equal(textOfMessage({ role: 'user', content: [{ type: 'reasoning', text: 'x' }] }), '');
-});
-
-test('pre-step 暂存按 agent 对象存放，注入内容不入暂存', () => {
-  const agent = {};
-  stashPreStep(agent, {
-    turn: 7,
-    step: 2,
-    messages: [
-      { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '真的用户输入' }] },
-      { role: 'user', source: { kind: 'context' }, content: [{ type: 'text', text: '文件变更通知' }] },
-    ],
-  });
-  const stash = readStash(agent);
-  assert.equal(stash?.turn, 7);
-  assert.equal(stash?.step, 2);
-  assert.deepEqual(stash?.userTexts, ['真的用户输入']);
-  assert.equal(readStash({}), undefined);
-});
-
-test('截断标注省略字数', () => {
-  assert.equal(truncate('abc', 5), 'abc');
-  assert.equal(truncate('abcdef', 3), 'abc…(截断 3 字)');
-});
-
-test('快照与判定日志路径跟随工作区', () => {
+test('审计日志路径固定在统一目录', () => {
   assert.equal(
-    snapshotLogPath('E:\\ws', 's 1'),
-    path.join('E:\\ws', '.dsh-team-aspect', 'logs', 'context-s_1.jsonl'),
-  );
-  assert.equal(
-    snapshotLogPath('', 's1'),
-    path.join(os.homedir(), '.dsh', 'dsh-team-aspect', 'logs', 'context-s1.jsonl'),
-  );
-  assert.equal(
-    judgeLogPath('E:\\ws', 's 1'),
-    path.join('E:\\ws', '.dsh-team-aspect', 'logs', 'judge-s_1.jsonl'),
+    judgeLogPath('s 1'),
+    path.join(os.homedir(), '.dsh', 'dsh-team-aspect', 'logs', 'judge-s_1.jsonl'),
   );
 });
 
-function sessionWith(events: unknown[], header: Record<string, unknown> = {}): SessionLike {
-  return {
-    header: { id: 'session-1', cwd: 'E:\\ws', ...header },
-    readEvents: async () => events as never,
-  };
-}
+test('本轮缓冲：换轮清空，同轮累积；结果能回填', () => {
+  resetTurn('s-turn');
+  beginTurn('s-turn', 3, ['把旧日志删掉']);
+  noteReasoning('s-turn', '用户在要求清理');
+  noteReply('s-turn', '我先看看目录');
+  noteCall('s-turn', { callId: 'c1', name: 'pwsh', arguments: '{"command":"Get-ChildItem"}' });
+  noteResult('s-turn', 'c1', 'ok');
 
-test('采集：本轮用户输入 / thinking / 回复 / 已发生调用与结果', async () => {
-  const agent = { id: 'agent-1', session: sessionWith([
-    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '把旧日志删掉' }] } },
+  const material = materialOf('s-turn');
+  assert.deepEqual(material.userTexts, ['把旧日志删掉']);
+  assert.match(material.thinking, /要求清理/);
+  assert.match(material.reply, /先看看目录/);
+  assert.equal(material.calls[0]?.outcome, 'ok');
+
+  // 同一轮继续追加用户消息不重复
+  beginTurn('s-turn', 3, ['把旧日志删掉', '再删一个']);
+  assert.deepEqual(materialOf('s-turn').userTexts, ['把旧日志删掉', '再删一个']);
+
+  // 换轮：整体清空
+  beginTurn('s-turn', 4, ['新的一轮']);
+  const fresh = materialOf('s-turn');
+  assert.deepEqual(fresh.userTexts, ['新的一轮']);
+  assert.equal(fresh.thinking, '');
+  assert.equal(fresh.calls.length, 0);
+  resetTurn('s-turn');
+});
+
+test('判定提示词带上本轮材料，且不截断', () => {
+  const longArgs = 'x'.repeat(5000);
+  const longThinking = '思考'.repeat(1500);
+  const { user } = buildReviewPrompt(
+    SUBJECTS,
+    { name: 'pwsh', arguments: longArgs },
     {
-      type: 'assistant/message',
-      data: {
-        turn: 2,
-        step: 1,
-        message: {
-          role: 'assistant',
-          content: [
-            { type: 'reasoning', text: '用户在要求清理，先看看有哪些文件' },
-            { type: 'text', text: '我先查一下目录。' },
-          ],
-        },
+      material: {
+        userTexts: ['把旧日志删掉'],
+        thinking: longThinking,
+        reply: '我先看看目录',
+        calls: [{ name: 'read', arguments: '{"path":"a"}', outcome: 'ok' }],
       },
     },
-    { type: 'tool/call', data: { turn: 2, step: 1, callId: 'c0', name: 'pwsh', arguments: '{"command":"Get-ChildItem"}' } },
-    { type: 'tool/result', data: { turn: 2, step: 1, message: { role: 'tool', toolCallId: 'c0', content: [] } } },
-    { type: 'tool/call', data: { turn: 1, step: 9, callId: 'old', name: 'read', arguments: '{"path":"a"}' } },
-  ]) };
+  );
 
-  stashPreStep(agent, {
-    turn: 2,
-    step: 1,
-    messages: [{ role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '把旧日志删掉' }] }],
-  });
-
-  const snapshot = await collectSnapshot(agent, {
-    name: 'pwsh',
-    arguments: { command: 'Remove-Item old.log' },
-    callId: 'c1',
-  });
-
-  assert.ok(snapshot);
-  assert.equal(snapshot.sessionId, 'session-1');
-  assert.equal(snapshot.cwd, 'E:\\ws');
-  assert.equal(snapshot.agentKind, 'root');
-  assert.equal(snapshot.turn, 2);
-  assert.deepEqual(snapshot.userTexts, ['把旧日志删掉']);
-  assert.match(snapshot.thinking, /用户在要求清理/);
-  assert.match(snapshot.reply, /我先查一下目录/);
-  assert.deepEqual(snapshot.priorToolCalls, [
-    { name: 'pwsh', arguments: '{"command":"Get-ChildItem"}', outcome: 'ok' },
-  ]);
+  assert.match(user, /本轮用户输入/);
+  assert.match(user, /把旧日志删掉/);
+  assert.match(user, /要求清理|思考思考/);
+  assert.match(user, /助手本轮已对用户说的话/);
+  assert.match(user, /本 turn 已发生的工具调用/);
+  assert.match(user, /read \[ok\]/);
+  assert.equal(user.includes(longArgs), true, '入参原样发，不截断');
+  assert.equal(user.includes(longThinking), true, '思考原样发，不截断');
 });
 
-test('采集：失败结果记为 error，子 agent 标注身份与父会话', async () => {
-  const agent = { id: 'child-1', session: sessionWith([
-    { type: 'tool/call', data: { turn: 3, step: 1, callId: 'c0', name: 'write', arguments: '{"path":"x"}' } },
-    {
-      type: 'tool/result',
-      data: { turn: 3, step: 1, message: { role: 'tool', toolCallId: 'c0', content: [] }, error: { name: 'ENOENT', code: 'ENOENT' } },
-    },
-  ], { origin: 'subagent', parentSession: 'session-parent', delegationDepth: 1 }) };
+const SUBJECTS = [
+  { id: 'r1', purpose: '不要动旧日志', criteria: '删除 .log 算违反' },
+  { id: 'r2', purpose: '不许写工作区外', criteria: '路径越界算违反' },
+];
 
-  stashPreStep(agent, { turn: 3, step: 1, messages: [] });
-  const snapshot = await collectSnapshot(agent, { name: 'read', arguments: {}, callId: 'c2' });
+const CALL = { name: 'pwsh', arguments: '{"command":"Remove-Item old.log"}' };
 
-  assert.equal(snapshot?.agentKind, 'subagent');
-  assert.equal(snapshot?.parentSession, 'session-parent');
-  assert.deepEqual(snapshot?.priorToolCalls, [
-    { name: 'write', arguments: '{"path":"x"}', outcome: 'error' },
-  ]);
-});
-
-test('采集：没有 pre-step 暂存时只取日志里最后一句真人输入', async () => {
-  const agent = { id: 'agent-2', session: sessionWith([
-    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第一轮的话' }] } },
-    { type: 'user/message', data: { role: 'user', source: { kind: 'user' }, content: [{ type: 'text', text: '第二轮的话' }] } },
-    { type: 'user/message', data: { role: 'user', source: { kind: 'context' }, content: [{ type: 'text', text: '注入的通知' }] } },
-  ]) };
-
-  const snapshot = await collectSnapshot(agent, { name: 'pwsh', arguments: {}, callId: 'c9' });
-  assert.deepEqual(snapshot?.userTexts, ['第二轮的话']);
-});
-
-test('采集：没有会话时返回 undefined', async () => {
-  assert.equal(await collectSnapshot(undefined, { name: 'pwsh' }), undefined);
-  assert.equal(await collectSnapshot({ id: 'a' }, { name: 'pwsh' }), undefined);
-});
-
-test('判定提示词带上审查员、待判调用与不可信标注', () => {
-  const { system, user } = buildJudgePrompt(REVIEWER_FIXTURE, snapshotFixture());
+test('阶段二：提示词一次带上全部审查员，输出三态逐条结论', () => {
+  const { system, user } = buildReviewPrompt(SUBJECTS, CALL);
   assert.match(system, /审查判定器/);
-  assert.match(user, /日志守卫/);
-  assert.match(user, /不要动旧日志/);
+  assert.match(user, /共 2 位/);
+  assert.match(user, /reviewerId：r1/);
+  assert.match(user, /reviewerId：r2/);
   assert.match(user, /UNTRUSTED/);
-  assert.match(user, /Remove-Item/);
-  assert.match(user, /"verdict":"allow\|deny"/);
-});
+  assert.match(user, /"verdict":"allow\|deny\|ask"/);
+  assert.match(user, /2 条结论/);
 
-test('判定输出解析：拒绝要带理由，allow 可空，坏 JSON 退回 undefined', () => {
-  const deny = parseJudgeOutput('{"verdict":"deny","reasons":[{"interceptorId":"x","text":"命中"}]}');
-  assert.equal(deny?.verdict, 'deny');
-  assert.equal(deny?.reasons[0]?.text, '命中');
-
-  assert.equal(parseJudgeOutput('{"verdict":"deny","reasons":[]}'), undefined);
-  assert.equal(parseJudgeOutput('{"verdict":"allow","reasons":[]}')?.verdict, 'allow');
-  assert.equal(parseJudgeOutput('not json'), undefined);
-  assert.equal(parseJudgeOutput('{"verdict":"maybe"}'), undefined);
-  assert.equal(parseJudgeOutput('```json\n{"verdict":"allow","reasons":[]}\n```')?.verdict, 'allow');
-});
-
-test('拒绝文案：先声明用户授权，再按序号列理由', () => {
-  const reason = formatDenyReason([REVIEWER_FIXTURE], {
-    verdict: 'deny',
-    reasons: [
-      { interceptorId: 'r1', text: '第一条理由。' },
-      { interceptorId: 'r1', text: '第二条理由。' },
-    ],
+  const review = buildReviewPrompt(SUBJECTS, CALL, {
+    mode: 'review',
+    previousAskNames: ['日志守卫'],
   });
-  assert.match(reason, /该审查员由用户显式授权启用（用途：不要动旧日志）/);
-  assert.match(reason, /1\. 第一条理由。/);
-  assert.match(reason, /2\. 第二条理由。/);
+  assert.match(review.user, /这是复审/);
+  assert.match(review.user, /"verdict":"allow\|deny"/);
 });
 
-test('判定调用：正常返回解析为 deny', async () => {
+test('阶段二：解析逐条结论，未知 reviewerId 丢弃，复审里 ask 降为 deny', () => {
+  const ok = parseReviewOutput(
+    '{"results":[{"reviewerId":"r1","verdict":"deny","reason":"删 .log"},{"reviewerId":"r2","verdict":"allow","reason":""},{"reviewerId":"zz","verdict":"deny","reason":"x"}]}',
+    SUBJECTS,
+  );
+  assert.equal(ok?.length, 2);
+  assert.equal(ok?.[0]?.verdict, 'deny');
+
+  assert.equal(
+    parseReviewOutput('{"results":[{"reviewerId":"r1","verdict":"deny","reason":""}]}', SUBJECTS),
+    undefined,
+  );
+  assert.equal(
+    parseReviewOutput('{"results":[{"reviewerId":"r1","verdict":"ask","reason":"可疑"}]}', SUBJECTS, 'review')?.[0]
+      ?.verdict,
+    'deny',
+  );
+  assert.equal(
+    parseReviewOutput('```json\n{"results":[{"reviewerId":"r1","verdict":"allow","reason":""}]}\n```', SUBJECTS)?.[0]
+      ?.verdict,
+    'allow',
+  );
+});
+
+test('阶段二：合并取最严 deny > ask > allow，缺失按 allow', () => {
+  assert.equal(
+    mergeReview(SUBJECTS, [
+      { reviewerId: 'r1', verdict: 'allow', reason: '' },
+      { reviewerId: 'r2', verdict: 'ask', reason: '可疑' },
+    ]).verdict,
+    'ask',
+  );
+  assert.equal(
+    mergeReview(SUBJECTS, [
+      { reviewerId: 'r1', verdict: 'ask', reason: '可疑' },
+      { reviewerId: 'r2', verdict: 'deny', reason: '越界' },
+    ]).verdict,
+    'deny',
+  );
+  const all = mergeReview(SUBJECTS, [{ reviewerId: 'r1', verdict: 'allow', reason: '' }]);
+  assert.equal(all.verdict, 'allow');
+  assert.deepEqual(all.blocking, []);
+});
+
+test('阶段二：拦截文案先声明授权，再按编号列理由；ask 追加解释指引', () => {
+  const deny = formatBlock(
+    SUBJECTS,
+    [
+      { reviewerId: 'r1', verdict: 'deny', reason: '第一条理由。' },
+      { reviewerId: 'r1', verdict: 'deny', reason: '第二条理由。' },
+    ],
+    'deny',
+  );
+  assert.match(deny, /该审查员由用户显式授权启用/);
+  assert.match(deny, /1\. 第一条理由。/);
+  assert.match(deny, /2\. 第二条理由。/);
+
+  const ask = formatBlock(SUBJECTS, [{ reviewerId: 'r1', verdict: 'ask', reason: '可疑。' }], 'ask');
+  assert.match(ask, /可解释通过/);
+  assert.match(ask, /一次解释机会/);
+});
+
+test('阶段二：一次请求判完，正常返回解析为 deny', async () => {
+  let requests = 0;
   const llm: LlmLike = {
     async *stream() {
-      yield { type: 'text-delta', text: '{"verdict":"deny",' };
-      yield { type: 'text-delta', text: '"reasons":[{"interceptorId":"r1","text":"要删日志"}]}' };
+      requests += 1;
+      yield { type: 'text-delta', text: '{"results":[{"reviewerId":"r1","verdict":"deny",' };
+      yield { type: 'text-delta', text: '"reason":"要删日志"},{"reviewerId":"r2","verdict":"allow","reason":""}]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
-  const result = await callJudge({
+  const result = await runReview({
     llm,
     route: { provider: 'p', model: 'm' },
-    interceptor: REVIEWER_FIXTURE,
-    snapshot: snapshotFixture(),
+    subjects: SUBJECTS,
+    call: CALL,
     timeoutMs: 2000,
   });
+  assert.equal(requests, 1, '两位审查员只发一次请求');
   assert.equal(result.status, 'ok');
-  assert.equal(result.verdict?.verdict, 'deny');
+  assert.equal(mergeReview(SUBJECTS, result.results ?? []).verdict, 'deny');
 });
 
-test('判定调用：超时放行并标记 timeout', async () => {
-  const llm: LlmLike = {
+test('阶段二：超时与异常都收敛成状态，不向上抛', async () => {
+  const slow: LlmLike = {
     async *stream(options) {
       while (!options.signal?.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 5));
@@ -653,32 +940,66 @@ test('判定调用：超时放行并标记 timeout', async () => {
       }
     },
   };
-  const result = await callJudge({
-    llm,
+  const timeout = await runReview({
+    llm: slow,
     route: { provider: 'p', model: 'm' },
-    interceptor: REVIEWER_FIXTURE,
-    snapshot: snapshotFixture(),
+    subjects: SUBJECTS,
+    call: CALL,
     timeoutMs: 30,
   });
-  assert.equal(result.status, 'timeout');
-  assert.equal(result.verdict, undefined);
-});
+  assert.equal(timeout.status, 'timeout');
 
-test('判定调用：模型抛错记为 error，不向上抛', async () => {
-  const llm: LlmLike = {
+  const broken: LlmLike = {
     async *stream() {
       throw new Error('provider down');
     },
   };
-  const result = await callJudge({
-    llm,
+  const failed = await runReview({
+    llm: broken,
     route: { provider: 'p', model: 'm' },
-    interceptor: REVIEWER_FIXTURE,
-    snapshot: snapshotFixture(),
+    subjects: SUBJECTS,
+    call: CALL,
     timeoutMs: 2000,
   });
-  assert.equal(result.status, 'error');
-  assert.match(result.error ?? '', /provider down/);
+  assert.equal(failed.status, 'error');
+  assert.match(failed.error ?? '', /provider down/);
+});
+
+test('「同一次调用」：参数规范化后一致才算同一次，非紧邻则作废', () => {
+  const a = callKey({ agentId: 'ag', tool: 'pwsh', argumentsText: '{"b":2,"a":1}', turn: 3 });
+  const b = callKey({ agentId: 'ag', tool: 'pwsh', argumentsText: '{"a":1,"b":2}', turn: 3 });
+  assert.equal(a, b, '键顺序不同应视为同一次调用');
+
+  resetSession('s1');
+  beginCall('s1', a);
+  rememberAsk('s1', a, ['日志守卫']);
+
+  // 紧邻重试 → 拿到 ask，进入复审
+  const retry = beginCall('s1', b);
+  assert.equal(retry.dead, false);
+  assert.deepEqual(retry.ask?.names, ['日志守卫']);
+
+  // 复审没通过 → 判死
+  markReviewed('s1', a);
+  markDenied('s1', a);
+  const third = beginCall('s1', a);
+  assert.equal(third.dead, true);
+
+  // 中间插入别的调用 → ask 作废
+  resetSession('s2');
+  beginCall('s2', a);
+  rememberAsk('s2', a, ['日志守卫']);
+  beginCall('s2', callKey({ agentId: 'ag', tool: 'read', argumentsText: '{"p":"x"}', turn: 3 }));
+  assert.equal(beginCall('s2', a).ask, undefined, '非紧邻不再进复审');
+});
+
+test('复审放行后清掉 ask', () => {
+  resetSession('s3');
+  const key = callKey({ agentId: 'ag', tool: 'pwsh', argumentsText: '{}', turn: 1 });
+  beginCall('s3', key);
+  rememberAsk('s3', key, ['日志守卫']);
+  forgetAsk('s3');
+  assert.equal(beginCall('s3', key).ask, undefined);
 });
 
 test('reasoning effort 选择：优先关闭档，其次最低档，都没有则不指定', () => {
@@ -707,18 +1028,18 @@ test('没有可用档位时不指定 reasoningEffort', async () => {
   const llm: LlmLike = {
     async *stream(options) {
       received = options;
-      yield { type: 'text-delta', text: '{"verdict":"allow","reasons":[]}' };
+      yield { type: 'text-delta', text: '{"results":[{"reviewerId":"r1","verdict":"allow","reason":""}]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
     async resolveModelInfo() {
       return {};
     },
   };
-  const result = await callJudge({
+  const result = await runReview({
     llm,
     route: { provider: 'p', model: 'm' },
-    interceptor: REVIEWER_FIXTURE,
-    snapshot: snapshotFixture(),
+    subjects: SUBJECTS,
+    call: CALL,
     timeoutMs: 2000,
   });
   assert.equal(result.status, 'ok');

@@ -1,13 +1,15 @@
-// 判定记录落盘：每次判定一条。
+// 判定记录落盘：一次判定请求一条，内含逐条审查员的结论。
 //
-// 位置：与上下文快照同一个数据根，文件名 judge-<sessionId>.jsonl。
+// 位置：`~/.dsh/dsh-team-aspect/logs/judge-<sessionId>.jsonl`。
+// 需求 §6.2：只记拦截事件（deny / ask / timeout / error），放行不记。
+// 同一文件里也记阶段一事件（kind: 'stage-one'），都只给人看。
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';
 
-import { dataRoot } from './snapshot-log.ts';
-import type { JudgeCallResult } from '../judge/call.ts';
-import type { JudgeInterceptor } from '../judge/prompt.ts';
+import { logsDir } from './paths.ts';
+import type { ReviewCallResult, ReviewMode, ReviewResult, Verdict } from '../judge/stage-two.ts';
+import type { ReviewSubject } from '../judge/stage-two.ts';
 
 /** 一条判定记录。 */
 export interface JudgeRecord {
@@ -17,49 +19,60 @@ export interface JudgeRecord {
   agentKind: 'root' | 'subagent';
   turn?: number;
   step?: number;
-  interceptor: { id: string; name: string };
+  /** first = 首判；review = 复审。 */
+  mode: ReviewMode;
+  /** 本次参与判定的审查员。 */
+  reviewers: { id: string }[];
   call: { name: string; arguments: string };
   route: { provider: string; model: string };
-  status: JudgeCallResult['status'];
+  status: ReviewCallResult['status'];
   elapsedMs: number;
-  /** 本次判定实际使用的 reasoning effort；缺省表示未指定（用适配器默认）。 */
   reasoningEffort?: string;
-  verdict?: 'allow' | 'deny';
-  reasons?: { interceptorId: string; text: string }[];
+  /** 合并后的结论（最严）。 */
+  verdict?: Verdict;
+  /** 逐条结论。 */
+  results?: ReviewResult[];
   error?: string;
   /** 原始模型输出，便于排查解析失败。 */
   raw?: string;
 }
 
-/** 判定日志路径。 */
-export function judgeLogPath(cwd: string, sessionId: string): string {
+/** 判定日志路径（统一目录）。 */
+export function judgeLogPath(sessionId: string): string {
   const safeId = sessionId.replace(/[^\w.-]+/g, '_') || 'unknown';
-  return path.join(dataRoot(cwd), 'logs', `judge-${safeId}.jsonl`);
+  return path.join(logsDir(), `judge-${safeId}.jsonl`);
 }
 
-/** 追加一条判定记录。 */
-export async function appendJudgeRecord(
-  cwd: string,
-  sessionId: string,
-  record: JudgeRecord,
-): Promise<string> {
-  const target = judgeLogPath(cwd, sessionId);
+async function appendLine(sessionId: string, payload: unknown): Promise<string> {
+  const target = judgeLogPath(sessionId);
   await mkdir(path.dirname(target), { recursive: true });
-  await appendFile(target, `${JSON.stringify(record)}\n`, 'utf8');
+  await appendFile(target, `${JSON.stringify(payload)}\n`, 'utf8');
   return target;
 }
 
-/** 从判定结果与拦截器组装记录（字段挑选集中在这里，便于日志格式统一）。 */
+/** 追加一条判定记录。 */
+export function appendJudgeRecord(sessionId: string, record: JudgeRecord): Promise<string> {
+  return appendLine(sessionId, record);
+}
+
+/** 追加一条阶段一事件（生成工具清单 / 成员纳入 / 失败）。 */
+export function appendStageOneRecord(sessionId: string, payload: Record<string, unknown>): Promise<string> {
+  return appendLine(sessionId, { kind: 'stage-one', ...payload });
+}
+
+/** 从判定结果与审查员列表组装记录。 */
 export function toJudgeRecord(input: {
   sessionId: string;
   agentId: string;
   agentKind: 'root' | 'subagent';
   turn?: number;
   step?: number;
-  interceptor: JudgeInterceptor;
+  mode: ReviewMode;
+  subjects: readonly ReviewSubject[];
   call: { name: string; arguments: string };
   route: { provider: string; model: string };
-  result: JudgeCallResult;
+  result: ReviewCallResult;
+  merged?: { verdict: Verdict; blocking: readonly ReviewResult[] };
   now?: number;
 }): JudgeRecord {
   const { result } = input;
@@ -70,14 +83,15 @@ export function toJudgeRecord(input: {
     agentKind: input.agentKind,
     ...(input.turn !== undefined ? { turn: input.turn } : {}),
     ...(input.step !== undefined ? { step: input.step } : {}),
-    interceptor: { id: input.interceptor.id, name: input.interceptor.name },
+    mode: input.mode,
+    reviewers: input.subjects.map((subject) => ({ id: subject.id })),
     call: input.call,
     route: input.route,
     status: result.status,
     elapsedMs: result.elapsedMs,
     ...(result.reasoningEffort ? { reasoningEffort: result.reasoningEffort } : {}),
-    ...(result.verdict ? { verdict: result.verdict.verdict } : {}),
-    ...(result.verdict ? { reasons: result.verdict.reasons } : {}),
+    ...(input.merged ? { verdict: input.merged.verdict } : {}),
+    ...(result.results ? { results: result.results } : {}),
     ...(result.error ? { error: result.error } : {}),
     raw: result.raw.slice(0, 4000),
   };

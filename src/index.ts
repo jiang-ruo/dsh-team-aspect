@@ -1,33 +1,61 @@
 // dsh-team-aspect 宿主端（host）入口。
 //
-// 本文件只做装配：声明插件名、依赖的 cordis 服务，把各模块接到 ctx 上。
-// 具体能力分散在 src/ 下各目录：
-//   reviewers/  审查员的数据模型、匹配规则、持久化
-//   api/        浏览器端读写审查员的 HTTP 接口
-//   context/    判定输入采集（本轮用户输入、thinking、回复、已发生调用、agent 身份）
-//   judge/      LLM 判定（提示词装配、调用、输出解析、超时）
-//   audit/      上下文快照与判定记录落盘
-//   client/     浏览器端（左侧栏「审查」页）
+// 审查分两阶段（需求 §4A）：
+//   阶段一（prepare.ts）：会话内首次需要时，为每位审查员生成「要审哪些工具」的清单，
+//                        并把提示词型目标的成员纳入结论缓存进会话状态。
+//   阶段二（judge/stage-two.ts）：每次工具调用，先同步筛（会话生效 ∧ 工具在清单 ∧ 目标命中），
+//                        命中的审查员合并进一次请求判定，三态结论 → deny / allow / ask+复审。
+//
+// 本文件只做装配与编排：装配事件、串起两阶段、把结论变成工具层决策、落盘。
+
+import { randomUUID } from 'node:crypto';
 
 import { registerReviewerRoutes } from './api/reviewers.ts';
 import type { WebServerLike } from './api/reviewers.ts';
-import { appendJudgeRecord, toJudgeRecord } from './audit/judge-log.ts';
-import { appendSnapshot } from './audit/snapshot-log.ts';
+import { appendJudgeRecord, appendStageOneRecord, toJudgeRecord } from './audit/judge-log.ts';
 import { LOG_PREFIX, PLUGIN_NAME } from './constants.ts';
-import { collectSnapshot } from './context/collect.ts';
-import type { AgentLike } from './context/collect.ts';
-import { stashPreStep } from './context/store.ts';
-import { callJudge } from './judge/call.ts';
-import type { JudgeRoute, LlmLike } from './judge/call.ts';
-import { formatDenyReason } from './judge/prompt.ts';
-import { activeReviewers } from './reviewers/model.ts';
-import type { AgentIdentity, ReviewerMatch } from './reviewers/model.ts';
-import { listGroups, listReviewers, readSessionSelection } from './reviewers/store.ts';
+import { isHumanMessage, textOfMessage } from './context/store.ts';
+import {
+  beginTurn,
+  isTracked,
+  materialOf,
+  noteCall,
+  noteReasoning,
+  noteReply,
+  noteResult,
+} from './context/turn.ts';
+import { argumentsText } from './util/text.ts';
+import type { AgentLike } from './types/agent.ts';
+import { readStash, stashPreStep } from './context/store.ts';
+import type { LlmLike, Route } from './judge/llm.ts';
+import { beginCall, callKey, forgetAsk, markDenied, rememberAsk } from './judge/pending.ts';
+import type { AskState } from './judge/pending.ts';
+import { formatBlock, mergeReview, runReview } from './judge/stage-two.ts';
+import type { ReviewMode, ReviewSubject } from './judge/stage-two.ts';
+import type { ToolCatalogEntry } from './judge/stage-one.ts';
+import { prepareReviewers, viewsFromState } from './prepare.ts';
+import { currentEpoch } from './state-epoch.ts';
+import { mergeToolCatalog } from './reviewers/tool-catalog.ts';
+import { activeReviewers, isReviewerActive, isSelectedInSession } from './reviewers/model.ts';
+import type { AgentIdentity, Reviewer, ReviewerMatch } from './reviewers/model.ts';
+import {
+  listGroups,
+  listReviewers,
+  readSessionSelection,
+  readSessionState,
+  writeSessionState,
+} from './reviewers/store.ts';
 
 export const name = PLUGIN_NAME;
 
 /** 需要 tools / llm / webServer 服务就绪后再装监听器与接口。 */
 export const inject = ['tools', 'llm', 'webServer'];
+
+/** 模型流块（只声明旁听用到的字段）。 */
+interface StreamChunkLike {
+  type: string;
+  text?: string;
+}
 
 /** `agent/pre-step` 的 payload（只声明用到的字段）。 */
 interface PreStepPayload {
@@ -45,7 +73,11 @@ interface ToolCall {
   agent?: unknown;
 }
 
-type PreToolDecision = { kind: 'deny'; reason: string } | { kind: 'allow' } | { kind: 'ask'; reason?: string } | { kind: 'cancel' };
+type PreToolDecision =
+  | { kind: 'deny'; reason: string }
+  | { kind: 'allow' }
+  | { kind: 'ask'; reason?: string }
+  | { kind: 'cancel' };
 
 /** 本插件用到的 cordis 能力（只声明用到的部分）。 */
 export interface HostContext {
@@ -55,6 +87,10 @@ export interface HostContext {
   };
   llm: LlmLike;
   webServer: WebServerLike;
+  /** 工具注册表：阶段一取「当前完整工具列表」。 */
+  tools: {
+    getAll(): readonly ToolCatalogEntry[];
+  };
   /** 绑定到插件生命周期的副作用；返回的清理函数在卸载/重载时执行。 */
   effect(fn: () => (() => void) | void, label?: string): void;
   on<A extends unknown[]>(
@@ -64,10 +100,14 @@ export interface HostContext {
   ): () => void;
 }
 
+/** 本进程内：每个会话的阶段一为哪一轮、哪个配置版本准备过。 */
+const preparedTurns = new Map<string, { turn: number; epoch: number }>();
+
 export function apply(ctx: HostContext): void {
-  // 浏览器端读写审查员配置。挂在 effect 上，插件卸载/重载时自动撤掉路由，
+  // 本次装载的标识：换装载视为「会话下次激活」，失败的阶段一准备可重试一次。
+  const bootId = randomUUID();
+  // 浏览器端读写配置。挂在 effect 上，插件卸载/重载时自动撤掉路由，
   // 否则重新装载会撞 `webserver: duplicate exact route`。
-  // 万一路由已被占用（例如上次卸载没撤干净），只告警，不让整个插件激活失败。
   ctx.effect(() => {
     try {
       return registerReviewerRoutes(ctx.webServer);
@@ -80,56 +120,243 @@ export function apply(ctx: HostContext): void {
   // 暂存本轮用户输入：pre-step 早于 user/message 落盘，闸门里读日志会读不到。
   ctx.on('agent/pre-step', async (payload: PreStepPayload, next: () => Promise<unknown>) => {
     if (payload.agent) stashPreStep(payload.agent, payload);
+
+    // 本轮材料进内存缓冲（不读日志）：用户这一轮说了什么。
+    try {
+      const agent = payload.agent as AgentLike | undefined;
+      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+      if (sessionId) {
+        const userTexts = (payload.messages ?? [])
+          .filter(isHumanMessage)
+          .map(textOfMessage)
+          .filter((value) => value.length > 0);
+        beginTurn(sessionId, payload.turn, userTexts);
+      }
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} turn buffer init failed: ${String(error)}`);
+    }
+
+    // 阶段一的主触发点：每轮会话开始时准备一次（同一轮只做一次）。
+    try {
+      const agent = payload.agent as AgentLike | undefined;
+      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+      if (sessionId) await prepareForTurn(ctx, sessionId, agent, payload.turn, bootId);
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} stage-one prepare failed: ${String(error)}`);
+    }
+
     return next();
   });
 
-  // 闸门：命中某个审查员才进入判定，未命中零开销放行。
+  // 闸门。
   ctx.on(
     'tools/pre-execute',
     async (exec: ToolCall, next: () => Promise<PreToolDecision>) => {
       const agent = exec.agent as AgentLike | undefined;
+      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+      const agentId = typeof agent?.id === 'string' ? agent.id : String(agent?.id ?? '');
+      const stash = readStash(agent as object | undefined);
 
-      let matched: ReviewerMatch[] = [];
+      // 「同一次调用」的判定键（需求 §4A.4）：发起者 + 工具 + 规范化参数 + 同一轮。
+      const key = callKey({
+        agentId,
+        tool: exec.name,
+        argumentsText: argumentsText(exec.arguments),
+        turn: stash?.turn,
+      });
+      // 每次调用都更新「紧邻的上一次调用」；纯内存，无 IO。
+      const begin = sessionId ? beginCall(sessionId, key) : { adjacent: false, dead: false };
+
+      let decision: PreToolDecision | undefined;
       try {
-        const identity = await resolveIdentity(agent);
-        // 会话级选择：没有记录时按全局启用状态全部生效。
-        const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
-        const selection = sessionId ? await readSessionSelection(sessionId) : undefined;
-        matched = activeReviewers(
-          await listReviewers(),
-          exec,
-          identity,
-          await listGroups(),
-          selection,
-        );
+        decision = await gate(ctx, exec, agent, sessionId, key, begin, stash?.turn, bootId);
       } catch (error) {
-        ctx.logger.warn(`${LOG_PREFIX} reviewers load failed: ${String(error)}`);
+        ctx.logger.warn(`${LOG_PREFIX} gate failed: ${String(error)}`);
       }
-      if (matched.length === 0) return next();
 
-      const decision = await review(ctx, exec, agent, matched);
       return decision ?? next();
     },
     { prepend: true },
   );
 
-  ctx.logger.info(`${LOG_PREFIX} host applied (reviewers + judge)`);
+  // 旁听本轮模型流：累积思考与可见回复（只记跟踪中的会话；判定器自己的调用不带 sessionId）。
+  ctx.on('llm/stream', (options: { sessionId?: unknown }, next: () => AsyncIterable<StreamChunkLike>) => {
+    const sessionId = typeof options?.sessionId === 'string' ? options.sessionId : '';
+    const upstream = next();
+    if (!sessionId || !isTracked(sessionId)) return upstream;
+
+    return (async function* tee() {
+      for await (const chunk of upstream) {
+        if (chunk.type === 'reasoning-delta' && typeof chunk.text === 'string') noteReasoning(sessionId, chunk.text);
+        else if (chunk.type === 'text-delta' && typeof chunk.text === 'string') noteReply(sessionId, chunk.text);
+        yield chunk;
+      }
+    })();
+  });
+
+  // 工具结果：回填到本轮调用记录。
+  ctx.on('tools/result', (exec: ToolCall, result: { isError?: unknown } | undefined) => {
+    const agent = exec.agent as AgentLike | undefined;
+    const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+    if (!sessionId || !exec.callId) return;
+    noteResult(sessionId, exec.callId, result?.isError === true ? 'error' : 'ok');
+  });
+
+  ctx.logger.info(`${LOG_PREFIX} host applied (two-stage review)`);
+}
+
+/** 闸门主体：阶段一准备 → 同步筛选 → 阶段二判定。返回 undefined 表示放行。 */
+async function gate(
+  ctx: HostContext,
+  exec: ToolCall,
+  agent: AgentLike | undefined,
+  sessionId: string,
+  key: string,
+  begin: { adjacent: boolean; ask?: AskState; dead: boolean },
+  turn: number | undefined,
+  bootId: string,
+): Promise<PreToolDecision | undefined> {
+  const identity = await resolveIdentity(agent);
+  const selection = sessionId ? await readSessionSelection(sessionId) : undefined;
+  const groups = await listGroups();
+  const reviewers = await listReviewers();
+
+  // 谁可能参与：会话生效的审查员。
+  const candidates = reviewers.filter((reviewer) =>
+    selection ? isSelectedInSession(reviewer, selection) : isReviewerActive(reviewer, groups),
+  );
+  if (candidates.length === 0) return undefined;
+
+  const route = resolveRoute(agent);
+  if (!route) {
+    ctx.logger.warn(`${LOG_PREFIX} no route; review skipped, allowed`);
+    return undefined;
+  }
+
+  // ---- 阶段一：兜底 ----
+  // 主触发点是每轮开始时的 agent/pre-step；这里的兜底只在本轮还没准备过时补一次
+  // （例如用户在会话中途刚启用某个审查员/审查组）。
+  const prepared = sessionId ? preparedTurns.get(sessionId) : undefined;
+  const stale = !prepared || prepared.turn !== (turn ?? 0) || prepared.epoch !== currentEpoch();
+  if (sessionId && stale) {
+    await prepareForTurn(ctx, sessionId, agent, turn, bootId);
+  }
+
+  // ---- 阶段二：同步筛选（只读会话状态，不调模型）----
+  const state = sessionId ? await readSessionState(sessionId) : { reviewers: {}, members: {} };
+  const views = viewsFromState(state, reviewers);
+  const matched: ReviewerMatch[] = activeReviewers(reviewers, exec, identity, groups, selection, views);
+  if (matched.length === 0) return undefined;
+
+  // 同一次调用已被判死：不再调模型、不再给解释机会。
+  if (begin.dead) {
+    ctx.logger.warn(`${LOG_PREFIX} denied ${exec.name} (re-review already used)`);
+    return { kind: 'deny', reason: deadReason(begin.ask?.names ?? []) };
+  }
+
+  const stash = readStash(agent as object | undefined);
+  return review(ctx, exec, agent, matched, {
+    sessionId,
+    key,
+    route,
+    identity: { id: identity.id, kind: identity.kind },
+    ...(stash?.turn !== undefined ? { turn: stash.turn } : {}),
+    ...(stash?.step !== undefined ? { step: stash.step } : {}),
+    ...(begin.ask ? { ask: begin.ask } : {}),
+  });
 }
 
 /**
- * 解析发起调用的 agent 身份。
- * 名字只在子 agent 上读一次会话日志（`subagent/descriptor` 的 label），
- * 主 agent 不需要。
+ * 阶段一的主实现：为「本会话本轮」准备一次。
+ * 每轮开始（agent/pre-step）调用；会话中途启用审查员时由闸门兜底再调一次。
  */
+async function prepareForTurn(
+  ctx: HostContext,
+  sessionId: string,
+  agent: AgentLike | undefined,
+  turn: number | undefined,
+  bootId: string,
+): Promise<void> {
+  const wanted = turn ?? 0;
+  const epoch = currentEpoch();
+  const previous = preparedTurns.get(sessionId);
+  if (previous && previous.turn === wanted && previous.epoch === epoch) return;
+
+  const identity = await resolveIdentity(agent);
+  const selection = await readSessionSelection(sessionId);
+  const groups = await listGroups();
+  const reviewers = await listReviewers();
+  const candidates = reviewers.filter((reviewer) =>
+    selection ? isSelectedInSession(reviewer, selection) : isReviewerActive(reviewer, groups),
+  );
+
+  // 没有候选：本轮确实无事可做，标记掉，别每次调用都重读配置。
+  if (candidates.length === 0) {
+    preparedTurns.set(sessionId, { turn: wanted, epoch });
+    return;
+  }
+
+  const route = resolveRoute(agent);
+  if (!route) return; // 没有路由就先不标记，等下一次拿到路由再准备。
+
+  // 工具目录全局、只增不减：顺手并入当前工具，新审查员就有一份全量清单可用。
+  const catalog = await mergeToolCatalog(safeCatalog(ctx));
+  const prepared = await prepareReviewers({
+    llm: ctx.llm,
+    route,
+    reviewers: candidates,
+    catalog,
+    state: await readSessionState(sessionId),
+    turn: wanted,
+    bootId,
+    identity,
+  });
+
+  if (prepared.changed) {
+    try {
+      await writeSessionState(sessionId, prepared.state);
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} session state write failed: ${String(error)}`);
+    }
+    for (const event of prepared.events) {
+      try {
+        await appendStageOneRecord(sessionId, { ...event });
+      } catch (error) {
+        ctx.logger.warn(`${LOG_PREFIX} stage-one log failed: ${String(error)}`);
+      }
+    }
+  }
+
+  preparedTurns.set(sessionId, { turn: wanted, epoch });
+}
+
+/** 复核已经用完时的拒绝文案。 */
+function deadReason(names: readonly string[]): string {
+  const who = names.length > 0 ? `—— ${names.join('、')}` : '';
+  return (
+    `被审计拦截：该审查员由用户显式授权启用${who}。\n` +
+    '这次调用已经复审过，解释未被采信；同一调用不再给解释机会。'
+  );
+}
+
+/** 取当前工具列表；读失败当作空（阶段一也就无法准备，等于放行）。 */
+function safeCatalog(ctx: HostContext): readonly ToolCatalogEntry[] {
+  try {
+    return ctx.tools.getAll();
+  } catch (error) {
+    ctx.logger.warn(`${LOG_PREFIX} tool catalog read failed: ${String(error)}`);
+    return [];
+  }
+}
+
+/** 解析发起调用的 agent 身份（子 agent 才读一次显示名）。 */
 async function resolveIdentity(agent: AgentLike | undefined): Promise<AgentIdentity> {
   const header = agent?.session?.header;
   const kind = header?.origin === 'subagent' ? 'subagent' : 'root';
   const id = typeof agent?.id === 'string' ? agent.id : String(agent?.id ?? '');
   const parentSession = typeof header?.parentSession === 'string' ? header.parentSession : undefined;
 
-  if (kind !== 'subagent') {
-    return { kind, id, ...(parentSession ? { parentSession } : {}) };
-  }
+  if (kind !== 'subagent') return { kind, id, ...(parentSession ? { parentSession } : {}) };
 
   const label = await readSubagentLabel(agent);
   return { kind, id, ...(parentSession ? { parentSession } : {}), ...(label ? { label } : {}) };
@@ -152,94 +379,113 @@ async function readSubagentLabel(agent: AgentLike | undefined): Promise<string |
   return undefined;
 }
 
+/** 从会话请求头取当前路由（判定器必须跟随会话路由）。 */
+function resolveRoute(agent: AgentLike | undefined): Route | undefined {
+  const config = agent?.session?.requestHeader?.()?.config;
+  const provider = typeof config?.provider === 'string' ? config.provider : '';
+  const model = typeof config?.model === 'string' ? config.model : '';
+  if (!provider || !model) return undefined;
+  return { provider, model };
+}
+
+function toSubject(reviewer: Reviewer): ReviewSubject {
+  // 判定只需这三样：是谁、意图是什么、什么算违反。
+  return { id: reviewer.id, purpose: reviewer.purpose, criteria: reviewer.criteria };
+}
+
 /**
- * 对一次命中审查员的调用做判定。返回 deny 决策，或 undefined 表示放行。
- * 任何失败（无上下文、无路由、超时、解析失败）都放行并记录。
- *
- * 说明：多条审查员同时命中时，当前只用第一条去判定，拒绝理由里仍列出全部命中项；
- * 合并成一次请求的形态见需求 §4A.3。
+ * 阶段二：判定 + 三态 + 复审。
+ * 返回拒绝决策，或 undefined 表示放行；任何失败都放行（需求 §4.4）。
  */
 async function review(
   ctx: HostContext,
   exec: ToolCall,
   agent: AgentLike | undefined,
   matched: ReviewerMatch[],
+  state: {
+    sessionId: string;
+    key: string;
+    route: Route;
+    identity: { id: string; kind: 'root' | 'subagent' };
+    turn?: number;
+    step?: number;
+    ask?: AskState;
+  },
 ): Promise<PreToolDecision | undefined> {
-  const primary = matched[0];
-  if (!primary) return undefined;
-  const reviewer = primary.reviewer;
+  const subjects = matched.map((entry) => toSubject(entry.reviewer));
+  // 入参原样发，不截断。
+  const call = { name: exec.name, arguments: argumentsText(exec.arguments) };
 
-  let snapshot;
-  try {
-    snapshot = await collectSnapshot(agent, exec);
-  } catch (error) {
-    ctx.logger.warn(`${LOG_PREFIX} collect failed: ${String(error)}`);
-    return undefined;
-  }
-  if (!snapshot) {
-    ctx.logger.warn(`${LOG_PREFIX} matched "${reviewer.name}" but no session context; allowed`);
-    return undefined;
-  }
+  const mode: ReviewMode = state.ask ? 'review' : 'first';
+  // 材料来自内存缓冲（本轮用户输入 / 思考 / 已回复 / 已发生的调用），不读会话日志。
+  // 判定看的是「这次调用之前」的调用，所以这里先取快照，等放行后再把本次记进去。
+  const material = materialOf(state.sessionId);
 
-  try {
-    await appendSnapshot(snapshot);
-  } catch (error) {
-    ctx.logger.warn(`${LOG_PREFIX} snapshot write failed: ${String(error)}`);
-  }
-
-  const route = resolveRoute(agent);
-  if (!route) {
-    ctx.logger.warn(`${LOG_PREFIX} no route; judge skipped, allowed`);
-    return undefined;
-  }
-
-  const result = await callJudge({
+  const result = await runReview({
     llm: ctx.llm,
-    route,
-    interceptor: reviewer,
-    snapshot,
-    ...(primary.deferred ? { deferred: true } : {}),
+    route: state.route,
+    subjects,
+    call,
+    material,
+    mode,
+    ...(state.ask ? { previousAskNames: state.ask.names } : {}),
   });
 
-  try {
-    const record = toJudgeRecord({
-      sessionId: snapshot.sessionId,
-      agentId: snapshot.agentId,
-      agentKind: snapshot.agentKind,
-      ...(snapshot.turn !== undefined ? { turn: snapshot.turn } : {}),
-      ...(snapshot.step !== undefined ? { step: snapshot.step } : {}),
-      interceptor: reviewer,
-      call: snapshot.call,
-      route,
-      result,
-    });
-    await appendJudgeRecord(snapshot.cwd, snapshot.sessionId, record);
-  } catch (error) {
-    ctx.logger.warn(`${LOG_PREFIX} judge log write failed: ${String(error)}`);
+  const merged =
+    result.status === 'ok' && result.results ? mergeReview(subjects, result.results) : undefined;
+
+  // 只记拦截事件（deny / ask / timeout / error），放行不记（需求 §6.2）。
+  if (!merged || merged.verdict !== 'allow') {
+    try {
+      const record = toJudgeRecord({
+        sessionId: state.sessionId,
+        agentId: state.identity.id,
+        agentKind: state.identity.kind,
+        ...(state.turn !== undefined ? { turn: state.turn } : {}),
+        ...(state.step !== undefined ? { step: state.step } : {}),
+        mode,
+        subjects,
+        call,
+        route: state.route,
+        result,
+        ...(merged ? { merged } : {}),
+      });
+      await appendJudgeRecord(state.sessionId, record);
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} judge log write failed: ${String(error)}`);
+    }
   }
 
-  if (result.status !== 'ok' || !result.verdict) {
+  if (!merged) {
     ctx.logger.warn(`${LOG_PREFIX} judge ${result.status} (${result.elapsedMs}ms); allowed`);
     return undefined;
   }
 
-  if (result.verdict.verdict !== 'deny') return undefined;
+  if (merged.verdict === 'allow') {
+    if (state.ask) forgetAsk(state.sessionId);
+    if (exec.callId) {
+      noteCall(state.sessionId, {
+        callId: exec.callId,
+        name: exec.name,
+        arguments: call.arguments,
+      });
+    }
+    return undefined;
+  }
 
-  ctx.logger.warn(`${LOG_PREFIX} denied ${exec.name} by "${reviewer.name}" (${result.elapsedMs}ms)`);
-  return {
-    kind: 'deny',
-    reason: formatDenyReason(
-      matched.map((entry) => entry.reviewer),
-      result.verdict,
-    ),
-  };
-}
+  if (merged.verdict === 'ask') {
+    if (state.sessionId) {
+      rememberAsk(
+        state.sessionId,
+        state.key,
+        merged.blocking.map((item) => item.reviewerId),
+      );
+    }
+    ctx.logger.warn(`${LOG_PREFIX} ask ${exec.name} (${result.elapsedMs}ms)`);
+    return { kind: 'deny', reason: formatBlock(subjects, merged.blocking, 'ask') };
+  }
 
-/** 从会话的请求头取当前路由；没有则返回 undefined（判定器与主会话同路由）。 */
-function resolveRoute(agent: AgentLike | undefined): JudgeRoute | undefined {
-  const config = agent?.session?.requestHeader?.()?.config;
-  const provider = typeof config?.provider === 'string' ? config.provider : '';
-  const model = typeof config?.model === 'string' ? config.model : '';
-  if (!provider || !model) return undefined;
-  return { provider, model };
+  if (state.ask && state.sessionId) markDenied(state.sessionId, state.key);
+  ctx.logger.warn(`${LOG_PREFIX} denied ${exec.name} by judge (${result.elapsedMs}ms)`);
+  return { kind: 'deny', reason: formatBlock(subjects, merged.blocking, 'deny') };
 }
