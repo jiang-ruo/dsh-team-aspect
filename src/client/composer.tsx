@@ -255,8 +255,6 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
   };
 
   const count = draft.groupIds.length + draft.reviewerIds.length;
-  const groupNameOf = (reviewer: Reviewer) =>
-    groups.find((group) => group.id === reviewer.groupId)?.name ?? '未分组';
 
   return (
     <div className="dta-chip-wrap">
@@ -376,7 +374,6 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
                     <PickRow
                       key={reviewer.id}
                       label={reviewer.name}
-                      sub={groupNameOf(reviewer)}
                       checked={memberChecked(draft, reviewer)}
                       disabled={!explicit}
                       title={reviewer.groupId ? '该成员由所选审查组覆盖' : undefined}
