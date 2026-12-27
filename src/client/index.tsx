@@ -61,13 +61,20 @@
   border-radius: 7px; border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
 .dta-textarea { min-height: 56px; resize: vertical; }
 .dta-form-row { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
-.dta-chips { display: flex; flex-wrap: wrap; gap: 6px; }
-.dta-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 11px; padding: 2px 8px; border-radius: 999px;
-  border: 1px solid var(--dsw-alias-border-l2); color: var(--dsw-alias-label-secondary); }
-.dta-chip-x { cursor: pointer; border: none; background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1; }
-.dta-chip-x:hover { color: var(--dsw-alias-state-danger-primary); }
+.dta-spec-list { display: grid; gap: 6px; }
+.dta-spec-row { display: flex; align-items: center; gap: 8px; width: 100%; box-sizing: border-box;
+  padding: 6px 8px; font-size: 12px; border-radius: 7px;
+  border: 1px solid var(--dsw-alias-border-l2); background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-primary); }
+.dta-spec-row-empty { border-style: dashed; background: transparent; color: var(--dsw-alias-label-tertiary); }
+.dta-spec-text { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.dta-spec-x { cursor: pointer; border: none; background: transparent; color: var(--dsw-alias-label-tertiary); font-size: 12px; line-height: 1; padding: 2px 4px; }
+.dta-spec-x:hover { color: var(--dsw-alias-state-danger-primary); }
 .dta-spec-add { display: flex; gap: 6px; }
 .dta-spec-add .dta-select { width: 130px; flex: none; }
+.dta-spec-add-block { display: grid; grid-template-columns: 1fr auto; gap: 6px; }
+.dta-spec-add-block .dta-select { grid-column: 1 / -1; width: 100%; }
+.dta-spec-add-block .dta-textarea { grid-column: 1 / 2; width: 100%; }
+.dta-spec-add-block .dta-btn { grid-column: 2 / 3; align-self: end; }
 .dta-primary { font-size: 12px; padding: 4px 12px; border-radius: 7px; cursor: pointer;
   border: 1px solid var(--dsw-alias-button-primary-fill); background: var(--dsw-alias-button-primary-fill); color: var(--dsw-alias-label-primary-foreground); }
 .dta-primary:disabled { opacity: .6; cursor: default; }
@@ -123,7 +130,7 @@
     toolKind: 'name',
     toolValue: '',
     targets: [],
-    targetKind: 'name',
+    targetKind: 'describe',
     targetValue: '',
   };
 
@@ -133,25 +140,24 @@
   ];
 
   const TARGET_CHOICES: { value: TargetKind; label: string }[] = [
-    { value: 'name', label: '按名字' },
-    { value: 'describe', label: '按描述' },
-    { value: 'root', label: '主 agent' },
-    { value: 'subagents', label: '所有子 agent' },
-    { value: 'all', label: '所有 agent' },
+    { value: 'root', label: '主会话' },
+    { value: 'subagents', label: '团队其它成员' },
+    { value: 'name', label: '指定成员' },
+    { value: 'describe', label: '提示词描述审查对象(可随成员动态添加)' },
   ];
 
   /** 与宿主 reviewers/model.ts 的 describeTools 保持一致。 */
   function describeTool(spec: ToolSpec): string {
-    return spec.kind === 'name' ? `名字匹配 ${spec.pattern}` : `按描述：${spec.text}`;
+    return spec.kind === 'name' ? `指定工具：${spec.pattern}` : `说明：${spec.text}`;
   }
 
   /** 与宿主 reviewers/model.ts 的 describeTargets 保持一致。 */
   function describeTarget(spec: TargetSpec): string {
-    if (spec.kind === 'all') return '所有 agent';
-    if (spec.kind === 'root') return '主 agent';
-    if (spec.kind === 'subagents') return '所有子 agent';
-    if (spec.kind === 'name') return `名字匹配 ${spec.pattern}`;
-    return `按描述：${spec.text}`;
+    if (spec.kind === 'all') return '所有会话和成员';
+    if (spec.kind === 'root') return '主会话';
+    if (spec.kind === 'subagents') return '团队其它成员';
+    if (spec.kind === 'name') return `指定成员：${spec.pattern}`;
+    return `说明：${spec.text}`;
   }
 
   function sameSpec(a: ToolSpec | TargetSpec, b: ToolSpec | TargetSpec): boolean {
@@ -226,7 +232,8 @@
         label,
         hint,
         emptyText,
-        chips,
+        describeAsTextarea,
+        rows,
         choices,
         kind,
         value,
@@ -237,9 +244,11 @@
         onRemove,
       }: {
         label: string;
-        hint: string;
-        emptyText: string;
-        chips: { key: string; text: string }[];
+        hint?: string;
+        emptyText?: string;
+        /** 选「说明」时用大文本框而不是单行输入。 */
+        describeAsTextarea?: boolean;
+        rows: { key: string; text: string }[];
         choices: { value: string; label: string }[];
         kind: string;
         value: string;
@@ -250,29 +259,34 @@
         onRemove: (key: string) => void;
       }) {
         const needsValue = kind === 'name' || kind === 'describe';
+        const useTextarea = kind === 'describe' && describeAsTextarea === true;
         return (
           <div className="dta-field">
             <span className="dta-label">
               {label}
-              <span className="dta-hint">　{hint}</span>
+              {hint ? <span className="dta-hint">　{hint}</span> : null}
             </span>
 
-            <div className="dta-chips">
-              {chips.length === 0 ? (
-                <span className="dta-hint">{emptyText}</span>
+            <div className="dta-spec-list">
+              {rows.length === 0 ? (
+                emptyText ? (
+                  <div className="dta-spec-row dta-spec-row-empty">
+                    <span className="dta-spec-text">{emptyText}</span>
+                  </div>
+                ) : null
               ) : (
-                chips.map((chip) => (
-                  <span className="dta-chip" key={chip.key}>
-                    {chip.text}
-                    <button className="dta-chip-x" type="button" onClick={() => onRemove(chip.key)}>
+                rows.map((row) => (
+                  <div className="dta-spec-row" key={row.key}>
+                    <span className="dta-spec-text">{row.text}</span>
+                    <button className="dta-spec-x" type="button" onClick={() => onRemove(row.key)}>
                       ×
                     </button>
-                  </span>
+                  </div>
                 ))
               )}
             </div>
 
-            <div className="dta-spec-add">
+            <div className={useTextarea ? 'dta-spec-add dta-spec-add-block' : 'dta-spec-add'}>
               <select
                 className="dta-select"
                 value={kind}
@@ -285,18 +299,21 @@
                 ))}
               </select>
 
-              {needsValue ? (
+              {useTextarea ? (
+                <textarea
+                  className="dta-textarea"
+                  placeholder={placeholder}
+                  value={value}
+                  onChange={(event: { target: { value: string } }) => onValue(event.target.value)}
+                />
+              ) : needsValue ? (
                 <input
                   className="dta-input"
                   placeholder={placeholder}
                   value={value}
                   onChange={(event: { target: { value: string } }) => onValue(event.target.value)}
                 />
-              ) : (
-                <span className="dta-hint" style={{ alignSelf: 'center' }}>
-                  无需填写
-                </span>
-              )}
+              ) : null}
 
               <button className="dta-btn" type="button" onClick={onAdd}>
                 添加
@@ -339,6 +356,33 @@
           onChange({ tools: exists ? draft.tools : [...draft.tools, spec], toolValue: '' });
         };
 
+        /** 待确认的合并：主会话 + 团队其它成员 覆盖全部，但当前还带着其它条目。 */
+        const [pendingMerge, setPendingMerge] = useState<{ merged: TargetSpec[] } | null>(null);
+
+        /**
+         * 写入目标范围并做规范化：
+         * - `all` 是默认项，用户加了别的条目就自动顶掉它；
+         * - 同时选了「主会话」和「团队其它成员」等价于「所有会话和成员」：
+         *   没有其它条目时静默合并，带着指定成员/说明时先弹窗确认。
+         */
+        const commitTargets = (candidate: TargetSpec[]) => {
+          const withoutAll = candidate.filter((spec) => spec.kind !== 'all');
+          const hasRoot = withoutAll.some((spec) => spec.kind === 'root');
+          const hasMembers = withoutAll.some((spec) => spec.kind === 'subagents');
+
+          if (hasRoot && hasMembers) {
+            const others = withoutAll.filter((spec) => spec.kind !== 'root' && spec.kind !== 'subagents');
+            if (others.length > 0) {
+              setPendingMerge({ merged: [] });
+              return;
+            }
+            onChange({ targets: [] });
+            return;
+          }
+
+          onChange({ targets: withoutAll });
+        };
+
         const addTarget = () => {
           const text = draft.targetValue.trim();
           let spec: TargetSpec | undefined;
@@ -351,7 +395,12 @@
             return;
           }
           const exists = draft.targets.some((entry) => sameSpec(entry, spec));
-          onChange({ targets: exists ? draft.targets : [...draft.targets, spec], targetValue: '' });
+          if (exists) {
+            onChange({ targetValue: '' });
+            return;
+          }
+          commitTargets([...draft.targets.filter((entry) => entry.kind !== 'all'), spec]);
+          onChange({ targetValue: '' });
         };
 
         return (
@@ -374,44 +423,48 @@
                 </Field>
 
                 <SpecEditor
-                  label="触发工具"
-                  hint="空着 = 任意工具；可叠加多条"
-                  emptyText="（空：任意工具）"
-                  chips={draft.tools.map((spec, index) => ({
-                    key: `tool-${index}`,
-                    text: describeTool(spec),
-                  }))}
-                  choices={TOOL_CHOICES}
-                  kind={draft.toolKind}
-                  value={draft.toolValue}
-                  placeholder="工具名（可用 * 或 /正则/），或一句自然语言"
-                  onKind={(kind) => onChange({ toolKind: kind as ToolKind, toolValue: '' })}
-                  onValue={(value) => onChange({ toolValue: value })}
-                  onAdd={addTool}
-                  onRemove={(key) => {
-                    const index = Number(key.split('-')[1]);
-                    onChange({ tools: draft.tools.filter((_, position) => position !== index) });
-                  }}
-                />
-
-                <SpecEditor
                   label="目标范围"
-                  hint="空着 = 任意 agent；可叠加多条"
-                  emptyText="（空：所有 agent）"
-                  chips={draft.targets.map((spec, index) => ({
+                  emptyText="所有会话和成员"
+                  describeAsTextarea
+                  rows={draft.targets.map((spec, index) => ({
                     key: `target-${index}`,
                     text: describeTarget(spec),
                   }))}
                   choices={TARGET_CHOICES}
                   kind={draft.targetKind}
                   value={draft.targetValue}
-                  placeholder="子 agent 名字（可用成员名），或一句自然语言"
+                  placeholder={
+                    draft.targetKind === 'name'
+                      ? '指定成员的名字，例如 tester'
+                      : '用一段提示词描述要审查的对象，例如：只审查负责写测试的成员（新加入的成员也适用）'
+                  }
                   onKind={(kind) => onChange({ targetKind: kind as TargetKind, targetValue: '' })}
                   onValue={(value) => onChange({ targetValue: value })}
                   onAdd={addTarget}
                   onRemove={(key) => {
                     const index = Number(key.split('-')[1]);
-                    onChange({ targets: draft.targets.filter((_, position) => position !== index) });
+                    commitTargets(draft.targets.filter((_, position) => position !== index));
+                  }}
+                />
+
+                <SpecEditor
+                  label="触发工具"
+                  hint="空着 = 所有工具"
+                  emptyText="（空：所有工具）"
+                  rows={draft.tools.map((spec, index) => ({
+                    key: `tool-${index}`,
+                    text: describeTool(spec),
+                  }))}
+                  choices={TOOL_CHOICES}
+                  kind={draft.toolKind}
+                  value={draft.toolValue}
+                  placeholder="例如：所有会写文件的工具"
+                  onKind={(kind) => onChange({ toolKind: kind as ToolKind, toolValue: '' })}
+                  onValue={(value) => onChange({ toolValue: value })}
+                  onAdd={addTool}
+                  onRemove={(key) => {
+                    const index = Number(key.split('-')[1]);
+                    onChange({ tools: draft.tools.filter((_, position) => position !== index) });
                   }}
                 />
 
@@ -449,6 +502,41 @@
                   保存
                 </button>
               </div>
+
+              {pendingMerge ? (
+                <div className="dta-overlay">
+                  <div className="dta-modal" style={{ width: 'min(440px, 100%)' }}>
+                    <div className="dta-modal-head">
+                      <span className="dta-modal-title">合并为「所有会话和成员」？</span>
+                    </div>
+                    <div className="dta-modal-body">
+                      <p className="dta-hint">
+                        「主会话」+「团队其它成员」已经覆盖全部会话和成员。合并会移除你另外添加的条目
+                        （指定成员 / 说明）；选择保留则这次不加进去。
+                      </p>
+                    </div>
+                    <div className="dta-modal-foot">
+                      <button
+                        className="dta-btn"
+                        type="button"
+                        onClick={() => setPendingMerge(null)}
+                      >
+                        保留不合并（不添加）
+                      </button>
+                      <button
+                        className="dta-primary"
+                        type="button"
+                        onClick={() => {
+                          onChange({ targets: pendingMerge.merged });
+                          setPendingMerge(null);
+                        }}
+                      >
+                        合并
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              ) : null}
             </div>
           </div>
         );
@@ -468,7 +556,7 @@
         const tools = reviewer.trigger.tools.length === 0 ? '任意工具' : reviewer.trigger.tools.map(describeTool).join(' + ');
         const args = reviewer.trigger.match ? `，参数匹配 ${reviewer.trigger.match}` : '';
         const targets =
-          reviewer.targets.length === 0 ? '所有 agent' : reviewer.targets.map(describeTarget).join(' + ');
+          reviewer.targets.length === 0 ? '所有会话和成员' : reviewer.targets.map(describeTarget).join(' + ');
 
         return (
           <div className="dta-row">

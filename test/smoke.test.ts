@@ -131,11 +131,21 @@ test('审查员输入校验：名称/目的/判定条件必填，触发条件有
   assert.deepEqual(ok.value.targets, []);
   assert.equal(ok.value.enabled, true);
 
+  // 「所有」是默认值，不落盘成条目
+  const withAll = parseReviewerInput({
+    name: 'n',
+    purpose: 'p',
+    criteria: 'c',
+    targets: [{ kind: 'all' }, { kind: 'root' }],
+  });
+  assert.equal(withAll.ok, true);
+  if (withAll.ok) assert.deepEqual(withAll.value.targets, [{ kind: 'root' }]);
+
   const badRegex = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c', trigger: { tools: [], match: '/abc' } });
   assert.equal(badRegex.ok, false);
 });
 
-test('触发工具集合：空集合=任意工具，名字/描述/正则各走各的', () => {
+test('触发工具集合：空集合=所有工具，指定工具与说明各走各的', () => {
   assert.deepEqual(matchTools([], 'pwsh'), { matched: true, deferred: false });
   assert.deepEqual(matchTools([{ kind: 'name', pattern: 'pwsh' }], 'pwsh'), { matched: true, deferred: false });
   assert.deepEqual(matchTools([{ kind: 'name', pattern: 'read' }], 'pwsh'), { matched: false, deferred: false });
@@ -147,8 +157,8 @@ test('触发工具集合：空集合=任意工具，名字/描述/正则各走�
     matched: true,
     deferred: true,
   });
-  assert.equal(describeTools([]), '任意工具');
-  assert.equal(describeTools([{ kind: 'name', pattern: 'pwsh' }]), '名字匹配 pwsh');
+  assert.equal(describeTools([]), '所有工具');
+  assert.equal(describeTools([{ kind: 'name', pattern: 'pwsh' }]), '指定工具：pwsh');
 });
 
 test('参数匹配：空串放过、子串、正则、坏正则不炸', () => {
@@ -160,12 +170,11 @@ test('参数匹配：空串放过、子串、正则、坏正则不炸', () => {
   assert.equal(matchesArgument('/([a-z/', call), false);
 });
 
-test('名字匹配支持子串、通配与正则', () => {
+test('名字匹配是纯子串，忽略大小写，不做通配或正则', () => {
   assert.equal(matchName('review', 'agent-teams:t1:reviewer-a'), true);
   assert.equal(matchName('REVIEW', 'agent-teams:t1:reviewer-a'), true);
   assert.equal(matchName('reviewer-*', 'agent-teams:t1:reviewer-a'), false);
-  assert.equal(matchName('*reviewer-a', 'agent-teams:t1:reviewer-a'), true);
-  assert.equal(matchName('/reviewer-[ab]$/', 'agent-teams:t1:reviewer-a'), true);
+  assert.equal(matchName('/reviewer-[ab]$/', 'agent-teams:t1:reviewer-a'), false);
   assert.equal(matchName('tester', 'agent-teams:t1:reviewer-a'), false);
 });
 
@@ -192,7 +201,10 @@ test('目标范围是集合：主 agent + 指定子 agent 可叠加，描述类�
     matched: true,
     deferred: true,
   });
-  assert.equal(describeTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }]), '主 agent + 名字匹配 tester');
+  assert.equal(
+    describeTargets([{ kind: 'root' }, { kind: 'name', pattern: 'tester' }]),
+    '主会话 + 指定成员：tester',
+  );
 });
 
 test('审查员命中：启用 + 触发 + 目标三者都满足', () => {

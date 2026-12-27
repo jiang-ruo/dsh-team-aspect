@@ -145,7 +145,15 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
 
   return {
     ok: true,
-    value: { name, purpose, criteria, trigger: { tools, match }, targets, enabled: record.enabled !== false },
+    value: {
+      name,
+      purpose,
+      criteria,
+      trigger: { tools, match },
+      // 「所有」是默认值：不落盘成条目，空集合即代表它。
+      targets: targets.filter((spec) => spec.kind !== 'all'),
+      enabled: record.enabled !== false,
+    },
   };
 }
 
@@ -159,26 +167,9 @@ export function callArgumentsText(value: unknown): string {
   }
 }
 
-/** 名字匹配：子串（忽略大小写）、带 `*` 的通配，以及 `/正则/`。 */
+/** 名字匹配：忽略大小写的纯子串，不做通配或正则。 */
 export function matchName(pattern: string, candidate: string): boolean {
   if (!pattern || !candidate) return false;
-
-  const regex = /^\/(.*)\/([a-z]*)$/i.exec(pattern);
-  if (regex) {
-    try {
-      return new RegExp(regex[1] ?? '', regex[2] || 'i').test(candidate);
-    } catch {
-      return false;
-    }
-  }
-
-  if (pattern.includes('*')) {
-    const source = pattern
-      .split('*')
-      .map((part) => part.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
-      .join('.*');
-    return new RegExp(`^${source}$`, 'i').test(candidate);
-  }
 
   return candidate.toLowerCase().includes(pattern.toLowerCase());
 }
@@ -290,22 +281,22 @@ export function activeReviewers(
 
 /** 把工具集合渲染成可读文本（给判定提示词与列表 UI 用）。 */
 export function describeTools(tools: readonly ToolSpec[]): string {
-  if (tools.length === 0) return '任意工具';
+  if (tools.length === 0) return '所有工具';
   return tools
-    .map((spec) => (spec.kind === 'name' ? `名字匹配 ${spec.pattern}` : `按描述：${spec.text}`))
+    .map((spec) => (spec.kind === 'name' ? `指定工具：${spec.pattern}` : `说明：${spec.text}`))
     .join(' + ');
 }
 
 /** 把目标范围渲染成可读文本（给判定提示词与列表 UI 用）。 */
 export function describeTargets(targets: readonly TargetSpec[]): string {
-  if (targets.length === 0) return '所有 agent';
+  if (targets.length === 0) return '所有会话和成员';
   return targets
     .map((spec) => {
-      if (spec.kind === 'all') return '所有 agent';
-      if (spec.kind === 'root') return '主 agent';
-      if (spec.kind === 'subagents') return '所有子 agent';
-      if (spec.kind === 'name') return `名字匹配 ${spec.pattern}`;
-      return `按描述：${spec.text}`;
+      if (spec.kind === 'all') return '所有会话和成员';
+      if (spec.kind === 'root') return '主会话';
+      if (spec.kind === 'subagents') return '团队其它成员';
+      if (spec.kind === 'name') return `指定成员：${spec.pattern}`;
+      return `说明：${spec.text}`;
     })
     .join(' + ');
 }
@@ -346,7 +337,8 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     purpose: typeof record.purpose === 'string' ? record.purpose : '',
     criteria: typeof record.criteria === 'string' ? record.criteria : '',
     trigger: { tools, match: typeof triggerRaw.match === 'string' ? triggerRaw.match : '' },
-    targets,
+    // 「所有」是默认值：旧配置里的显式 all 一律收敛成空集合。
+    targets: targets.filter((spec) => spec.kind !== 'all'),
     enabled: record.enabled !== false,
     createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
   };
