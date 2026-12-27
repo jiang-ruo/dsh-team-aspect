@@ -366,11 +366,7 @@ export function describeTargets(targets: readonly TargetSpec[]): string {
     .join(' + ');
 }
 
-/**
- * 把磁盘上的旧格式收敛成当前格式：
- * - 旧 `trigger.tool`（字符串，`*` 表示任意）→ `trigger.tools`（空集合表示任意）
- * - 旧 `target`（单值 root/subagent/all）→ `targets`（集合）
- */
+/** 把磁盘上的记录收敛成当前形状：缺字段按默认值补齐，无法识别的条目丢弃。 */
 export function normalizeReviewer(raw: unknown): Reviewer | undefined {
   if (!raw || typeof raw !== 'object') return undefined;
   const record = raw as Record<string, unknown>;
@@ -382,19 +378,10 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
   const tools: ToolSpec[] = Array.isArray(triggerRaw.tools)
     ? triggerRaw.tools.map(parseToolSpec).filter((spec): spec is ToolSpec => spec !== undefined)
     : [];
-  if (tools.length === 0) {
-    const legacyTool = asString(triggerRaw.tool);
-    if (legacyTool && legacyTool !== '*') tools.push({ kind: 'name', pattern: legacyTool });
-  }
 
   const targets: TargetSpec[] = Array.isArray(record.targets)
     ? record.targets.map(parseTargetSpec).filter((spec): spec is TargetSpec => spec !== undefined)
     : [];
-  if (targets.length === 0) {
-    const legacyTarget = asString(record.target);
-    if (legacyTarget === 'root') targets.push({ kind: 'root' });
-    else if (legacyTarget === 'subagent') targets.push({ kind: 'subagents' });
-  }
 
   return {
     id,
@@ -402,10 +389,10 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     purpose: typeof record.purpose === 'string' ? record.purpose : '',
     criteria: typeof record.criteria === 'string' ? record.criteria : '',
     trigger: { tools },
-    // 「所有」是默认值：旧配置里的显式 all 一律收敛成空集合。
+    // 「所有」是默认值：不落盘成条目，空集合即代表它。
     targets: targets.filter((spec) => spec.kind !== 'all'),
     ...(asString(record.groupId) ? { groupId: asString(record.groupId) } : {}),
-    // 默认不启用：磁盘上缺这个字段的旧记录一律按停用处理。
+    // 默认不启用：缺这个字段一律按停用处理。
     enabled: record.enabled === true,
     createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
   };

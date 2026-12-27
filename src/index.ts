@@ -67,7 +67,7 @@ export interface HostContext {
 export function apply(ctx: HostContext): void {
   // 浏览器端读写审查员配置。挂在 effect 上，插件卸载/重载时自动撤掉路由，
   // 否则重新装载会撞 `webserver: duplicate exact route`。
-  // 万一路由已被占用（例如旧版本泄漏的注册还在），只告警，不让整个插件激活失败。
+  // 万一路由已被占用（例如上次卸载没撤干净），只告警，不让整个插件激活失败。
   ctx.effect(() => {
     try {
       return registerReviewerRoutes(ctx.webServer);
@@ -156,8 +156,8 @@ async function readSubagentLabel(agent: AgentLike | undefined): Promise<string |
  * 对一次命中审查员的调用做判定。返回 deny 决策，或 undefined 表示放行。
  * 任何失败（无上下文、无路由、超时、解析失败）都放行并记录。
  *
- * 说明：多条审查员同时命中时，当前只用第一条去判定，拒绝理由里仍列出全部命中项。
- * 合并成一次请求（需求 4.3 / Q16）在 Step 6 完成。
+ * 说明：多条审查员同时命中时，当前只用第一条去判定，拒绝理由里仍列出全部命中项；
+ * 合并成一次请求的形态见需求 §4A.3。
  */
 async function review(
   ctx: HostContext,

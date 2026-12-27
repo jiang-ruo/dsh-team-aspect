@@ -1,10 +1,10 @@
-// 判定输入的落盘（Step 3 用：让人能直接看采集到的内容）。
+// 判定输入的落盘：让人能直接看采集到的内容。
 //
 // 位置：工作区内的 `.dsh-team-aspect/logs/context-<sessionId>.jsonl`，
 // 与会话日志分开存放，不污染仓库（该目录由用户自行决定是否 gitignore）。
 // 工作区未知时退回 `~/.dsh/dsh-team-aspect/logs/`。
 //
-// Step 7 会把拦截记录单独落盘；这里只放调试用的判定输入快照。
+// 这里只放判定输入快照；拦截记录单独存放，见需求 §6.2。
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import os from 'node:os';

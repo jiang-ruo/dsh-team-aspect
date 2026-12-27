@@ -7,8 +7,7 @@
 // 失败语义（需求 4.5）：超时、调用失败、输出不合规 —— 一律放行，只记状态。
 // 判定器不得影响正常任务推进。
 //
-// 超时上限默认 5s，可用环境变量 DSH_TEAM_ASPECT_JUDGE_TIMEOUT_MS 覆盖；
-// Step 10 的 GUI 会把它挪到设置里。
+// 超时上限默认 5s，可用环境变量 DSH_TEAM_ASPECT_JUDGE_TIMEOUT_MS 覆盖。
 
 import { buildJudgePrompt, parseJudgeOutput } from './prompt.ts';
 import type { JudgeInterceptor, JudgeVerdict } from './prompt.ts';

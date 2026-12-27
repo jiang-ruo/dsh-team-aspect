@@ -1,7 +1,6 @@
-// 判定记录落盘（Step 4：每次判定一条）。
+// 判定记录落盘：每次判定一条。
 //
 // 位置：与上下文快照同一个数据根，文件名 judge-<sessionId>.jsonl。
-// Step 7 会把拦截记录独立成正式审计日志；这里先保证判定过程可查。
 
 import { appendFile, mkdir } from 'node:fs/promises';
 import path from 'node:path';

@@ -1,4 +1,4 @@
-// 判定输入采集（Step 3：只采集 + 落盘，不做判定）。
+// 判定输入采集：只采集，不做判定。
 //
 // 采集四类信息（来源均已核实）：
 //   1. 本轮用户最后输入   ← agent/pre-step 暂存（见 context/store.ts），回退到日志 user/message
@@ -6,7 +6,7 @@
 //   3. 本轮已可见回复     ← 同一事件的 text 块
 //   4. 本 turn 已发生的工具调用与结果 ← 日志 tool/call + tool/result，按 data.turn 过滤
 //
-// 事件用 `session.readEvents()`（同步快照 API 已标记废弃，新代码不许用）。
+// 事件用 `session.readEvents()`；同步快照 API 不允许用于新代码。
 
 import { readStash, textOfMessage } from './store.ts';
 
