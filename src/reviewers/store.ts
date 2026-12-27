@@ -1,13 +1,19 @@
-// 审查员、审查组与会话级选择的持久化。
+// 配置与会话数据的存储层：内存为主，磁盘只做持久化。
 //
-// 落在 `~/.dsh/dsh-team-aspect/`：
-//   reviewers.json          审查员列表（全局）
-//   groups.json             审查组列表（全局）
-//   session-selections.json 会话级选择（哪个会话启用哪些组/审查员）
-// 写入串行化并采用「写临时文件 + 改名」，避免并发保存互相覆盖或留下半个文件。
-// 读失败（文件不存在 / JSON 损坏）一律当作空，绝不让闸门因此崩掉。
+// 规则：
+//   · 插件装载后第一次用到数据时，把全局配置（reviewers / groups）读一次进内存；
+//     每个会话的选择 / 状态 / 工具目录也在该会话第一次被用到时读一次进内存。
+//   · 运行期读的全部是内存，不再碰盘；写时先改内存，再原子落盘。
+//   · 磁盘文件缺失或损坏一律当空，绝不让闸门因此崩掉。
+//
+// 目录布局（`~/.dsh/dsh-team-aspect/`）：
+//   reviewers.json                  审查员（全局）
+//   groups.json                     审查组（全局）
+//   sessions/<会话>/selection.json  本会话启用哪些组/审查员
+//   sessions/<会话>/state.json      阶段一产物
+//   sessions/<会话>/tools.json      本会话工具目录（name + description，只增不减）
 
-import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
@@ -15,303 +21,65 @@ import path from 'node:path';
 import { applyGroupMembership, normalizeGroup, normalizeReviewer } from './model.ts';
 import type { Group, GroupInput, Reviewer, ReviewerInput, SessionSelection } from './model.ts';
 
-/** 配置目录。 */
+/** 配置根目录。 */
 export function configDir(): string {
   return path.join(os.homedir(), '.dsh', 'dsh-team-aspect');
 }
 
-/** 配置文件路径。 */
 export function reviewersFile(): string {
   return path.join(configDir(), 'reviewers.json');
 }
 
-/** 审查组配置文件路径。 */
 export function groupsFile(): string {
   return path.join(configDir(), 'groups.json');
 }
 
-/** 会话级选择文件路径。 */
-export function selectionsFile(): string {
-  return path.join(configDir(), 'session-selections.json');
+export function sessionDir(sessionId: string): string {
+  return path.join(configDir(), 'sessions', sanitize(sessionId));
 }
 
-/** 会话状态文件路径（阶段一产物，程序读）。 */
-export function sessionStateFile(): string {
-  return path.join(configDir(), 'session-state.json');
+export function selectionFile(sessionId: string): string {
+  return path.join(sessionDir(sessionId), 'selection.json');
 }
 
-/** 读全部审查员；任何异常都退化为空列表。 */
-export async function listReviewers(): Promise<Reviewer[]> {
-  try {
-    const text = await readFile(reviewersFile(), 'utf8');
-    const parsed = JSON.parse(text) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((entry) => normalizeReviewer(entry))
-      .filter((entry): entry is Reviewer => entry !== undefined);
-  } catch {
-    return [];
-  }
+export function stateFile(sessionId: string): string {
+  return path.join(sessionDir(sessionId), 'state.json');
 }
 
-/** 写入串行队列：并发保存按调用顺序落盘。 */
-let writeChain: Promise<unknown> = Promise.resolve();
+export function sessionToolsFile(sessionId: string): string {
+  return path.join(sessionDir(sessionId), 'tools.json');
+}
 
-/** 原子写 JSON：先写临时文件再改名，读者永不会看到半个文件。 */
+function sanitize(sessionId: string): string {
+  return sessionId.replace(/[^\w.-]+/g, '_') || 'unknown';
+}
+
+// ------------------------------------------------------------------ 写队列 ---
+
+const chains = new Map<string, Promise<unknown>>();
+
+function serialized<T>(key: string, task: () => Promise<T>): Promise<T> {
+  const previous = chains.get(key) ?? Promise.resolve();
+  const next = previous.then(task, task);
+  chains.set(key, next.catch(() => undefined));
+  return next;
+}
+
 async function persistJson(file: string, value: unknown): Promise<void> {
-  await mkdir(configDir(), { recursive: true });
+  await mkdir(path.dirname(file), { recursive: true });
   const temp = `${file}.${process.pid}.tmp`;
   await writeFile(temp, `${JSON.stringify(value, null, 2)}\n`, 'utf8');
   await rename(temp, file);
 }
 
-async function persist(reviewers: Reviewer[]): Promise<Reviewer[]> {
-  await persistJson(reviewersFile(), reviewers);
-  return reviewers;
-}
-
-function serialized<T>(task: () => Promise<T>): Promise<T> {
-  const next = writeChain.then(task, task);
-  writeChain = next.catch(() => undefined);
-  return next;
-}
-
-/** 新建或更新一条审查员（同名不合并，按 id 区分）。 */
-export function upsertReviewer(input: ReviewerInput, id?: string): Promise<Reviewer[]> {
-  return serialized(async () => {
-    const current = await listReviewers();
-    const existingIndex = id ? current.findIndex((reviewer) => reviewer.id === id) : -1;
-
-    if (existingIndex >= 0 && current[existingIndex]) {
-      const previous = current[existingIndex];
-      const updated: Reviewer = { ...previous, ...input };
-      current[existingIndex] = updated;
-      return persist(current);
-    }
-
-    const created: Reviewer = {
-      id: randomUUID(),
-      ...input,
-      createdAt: new Date().toISOString(),
-    };
-    current.push(created);
-    return persist(current);
-  });
-}
-
-/** 删除一条审查员。 */
-export function deleteReviewer(id: string): Promise<Reviewer[]> {
-  return serialized(async () => {
-    const current = await listReviewers();
-    return persist(current.filter((reviewer) => reviewer.id !== id));
-  });
-}
-
-/** 单条启停。 */
-export function setReviewerEnabled(id: string, enabled: boolean): Promise<Reviewer[]> {
-  return serialized(async () => {
-    const current = await listReviewers();
-    return persist(current.map((reviewer) => (reviewer.id === id ? { ...reviewer, enabled } : reviewer)));
-  });
-}
-
-// ------------------------------------------------------------------- 审查组 ---
-
-/** 读全部审查组；任何异常都退化为空列表。 */
-export async function listGroups(): Promise<Group[]> {
+async function readJson(file: string): Promise<unknown> {
   try {
-    const text = await readFile(groupsFile(), 'utf8');
-    const parsed = JSON.parse(text) as unknown;
-    if (!Array.isArray(parsed)) return [];
-    return parsed
-      .map((entry) => normalizeGroup(entry))
-      .filter((entry): entry is Group => entry !== undefined);
+    return JSON.parse(await readFile(file, 'utf8')) as unknown;
   } catch {
-    return [];
+    return undefined;
   }
 }
 
-/** 组保存后的完整状态。 */
-export interface GroupSaveResult {
-  groups: Group[];
-  reviewers: Reviewer[];
-}
-
-/**
- * 新建或更新一个审查组，并按「组拉人」语义同步成员归属。
- * 成员关系仍存在审查员的 `groupId` 上（不引入第二份成员表），
- * 由 applyGroupMembership 计算增减。
- */
-export function saveGroup(
-  input: GroupInput,
-  options: { id?: string; reviewerIds: readonly string[] },
-): Promise<GroupSaveResult> {
-  return serialized(async () => {
-    const groups = await listGroups();
-    const index = options.id ? groups.findIndex((group) => group.id === options.id) : -1;
-
-    let group: Group;
-    if (index >= 0 && groups[index]) {
-      const previous = groups[index] as Group;
-      group = { ...previous, ...input };
-      groups[index] = group;
-    } else {
-      group = { id: randomUUID(), ...input, createdAt: new Date().toISOString() };
-      groups.push(group);
-    }
-    await persistJson(groupsFile(), groups);
-
-    const membership = applyGroupMembership(await listReviewers(), group.id, options.reviewerIds);
-    if (membership.changed) await persist(membership.reviewers);
-
-    return { groups, reviewers: membership.reviewers };
-  });
-}
-
-/**
- * 删除审查组，并把其成员移出该组。
- * 不做这一步的话，组被删后成员会带着悬空 groupId 留在配置里。
- */
-export function deleteGroup(id: string): Promise<Group[]> {
-  return serialized(async () => {
-    const groups = (await listGroups()).filter((group) => group.id !== id);
-    const reviewers = await listReviewers();
-    const ungrouped = reviewers.map((reviewer) => {
-      if (reviewer.groupId !== id) return reviewer;
-      const { groupId: _dropped, ...rest } = reviewer;
-      return rest as Reviewer;
-    });
-
-    await persistJson(groupsFile(), groups);
-    await persist(ungrouped);
-    return groups;
-  });
-}
-
-/** 整组启停。 */
-export function setGroupEnabled(id: string, enabled: boolean): Promise<Group[]> {
-  return serialized(async () => {
-    const current = await listGroups();
-    const next = current.map((group) => (group.id === id ? { ...group, enabled } : group));
-    await persistJson(groupsFile(), next);
-    return next;
-  });
-}
-
-// --------------------------------------------------------------- 会话状态 ---
-
-/** 阶段一给某个审查员备好的东西（需求 §4A.5）。 */
-export interface ReviewerPrep {
-  /** 生成时的审查员定义签名：被编辑过就要重算。 */
-  reviewerSignature: string;
-  /** 生成时全局工具目录的条目数。目录只增不减，变大就说明出现了新工具。 */
-  preparedCatalogSize: number;
-  /** 生成/失败时的轮次：失败后要「再过十轮」才重试。 */
-  preparedTurn: number;
-  /** 生成/失败时所在的插件装载实例：换一次装载＝「会话下次激活」，失败可重试。 */
-  bootId: string;
-  /** 这个审查员要审的工具清单。 */
-  tools: string[];
-  status: 'ok' | 'failed';
-  error?: string;
-  preparedAt: string;
-}
-
-/** 提示词型目标：某成员是否纳入某审查员。 */
-export interface MemberVerdict {
-  include: boolean;
-  /** ok = 判出来了；failed = 判失败（本次按不纳入，后续重试）。 */
-  status: 'ok' | 'failed';
-  /** 判定时的轮次：失败后要「再过十轮」才重试。 */
-  turn: number;
-  /** 判定时所在的插件装载实例：换装载即视为「会话下次激活」。 */
-  bootId: string;
-  at: string;
-}
-
-/** 一个会话的阶段一产物。程序判断只读它，不读审计日志。 */
-export interface SessionState {
-  /** reviewerId → 准备结果。 */
-  reviewers: Record<string, ReviewerPrep>;
-  /** 提示词型目标：reviewerId → 成员 id → 结论。 */
-  members: Record<string, Record<string, MemberVerdict>>;
-}
-
-/** 读某会话的状态；没有记录返回空壳。 */
-export async function readSessionState(sessionId: string): Promise<SessionState> {
-  const empty: SessionState = { reviewers: {}, members: {} };
-  if (!sessionId) return empty;
-  try {
-    const parsed = JSON.parse(await readFile(sessionStateFile(), 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return empty;
-    const entry = (parsed as Record<string, unknown>)[sessionId];
-    if (!entry || typeof entry !== 'object') return empty;
-
-    const record = entry as Record<string, unknown>;
-    const reviewers: Record<string, ReviewerPrep> = {};
-    const rawReviewers = record.reviewers;
-    if (rawReviewers && typeof rawReviewers === 'object' && !Array.isArray(rawReviewers)) {
-      for (const [id, value] of Object.entries(rawReviewers as Record<string, unknown>)) {
-        if (!value || typeof value !== 'object') continue;
-        const item = value as Record<string, unknown>;
-        reviewers[id] = {
-          reviewerSignature: typeof item.reviewerSignature === 'string' ? item.reviewerSignature : '',
-          preparedCatalogSize: typeof item.preparedCatalogSize === 'number' ? item.preparedCatalogSize : 0,
-          preparedTurn: typeof item.preparedTurn === 'number' ? item.preparedTurn : 0,
-          bootId: typeof item.bootId === 'string' ? item.bootId : '',
-          tools: stringList(item.tools),
-          status: item.status === 'ok' ? 'ok' : 'failed',
-          ...(typeof item.error === 'string' ? { error: item.error } : {}),
-          preparedAt: typeof item.preparedAt === 'string' ? item.preparedAt : new Date(0).toISOString(),
-        };
-      }
-    }
-
-    const members: Record<string, Record<string, MemberVerdict>> = {};
-    const rawMembers = record.members;
-    if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) {
-      for (const [reviewerId, value] of Object.entries(rawMembers as Record<string, unknown>)) {
-        if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
-        const verdicts: Record<string, MemberVerdict> = {};
-        for (const [memberId, verdict] of Object.entries(value as Record<string, unknown>)) {
-          if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict)) continue;
-          const item = verdict as Record<string, unknown>;
-          verdicts[memberId] = {
-            include: item.include === true,
-            status: item.status === 'ok' ? 'ok' : 'failed',
-            turn: typeof item.turn === 'number' ? item.turn : 0,
-            bootId: typeof item.bootId === 'string' ? item.bootId : '',
-            at: typeof item.at === 'string' ? item.at : new Date(0).toISOString(),
-          };
-        }
-        members[reviewerId] = verdicts;
-      }
-    }
-
-    return { reviewers, members };
-  } catch {
-    return empty;
-  }
-}
-
-/** 写某会话的状态（按 sessionId 覆盖）。 */
-export function writeSessionState(sessionId: string, state: SessionState): Promise<void> {
-  return serialized(async () => {
-    let map: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(await readFile(sessionStateFile(), 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        map = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // 首次写入
-    }
-    map[sessionId] = state;
-    await persistJson(sessionStateFile(), map);
-  });
-}
-
-/** 把任意输入收拾成去重后的字符串数组。 */
 function stringList(value: unknown): string[] {
   if (!Array.isArray(value)) return [];
   const out: string[] = [];
@@ -321,26 +89,168 @@ function stringList(value: unknown): string[] {
   return out;
 }
 
-/** 读某个会话的选择；没有记录返回 undefined（= 沿用全局启用状态）。 */
-export async function readSessionSelection(sessionId: string): Promise<SessionSelection | undefined> {
-  if (!sessionId) return undefined;
-  try {
-    const parsed = JSON.parse(await readFile(selectionsFile(), 'utf8')) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
-    const entry = (parsed as Record<string, unknown>)[sessionId];
-    if (!entry || typeof entry !== 'object') return undefined;
-    const record = entry as Record<string, unknown>;
-    return {
-      groupIds: stringList(record.groupIds),
-      reviewerIds: stringList(record.reviewerIds),
-      excludedReviewerIds: stringList(record.excludedReviewerIds),
-    };
-  } catch {
-    return undefined;
+// ------------------------------------------------------------- 内存镜像 ---
+
+let reviewersCache: Reviewer[] | undefined;
+let groupsCache: Group[] | undefined;
+
+const selectionCache = new Map<string, SessionSelection | null>();
+const stateCache = new Map<string, SessionState>();
+
+/** 全局配置首次使用时载入内存（只读一次）。 */
+async function ensureGlobal(): Promise<void> {
+  if (reviewersCache === undefined) {
+    const parsed = await readJson(reviewersFile());
+    reviewersCache = Array.isArray(parsed)
+      ? parsed
+          .map((entry) => normalizeReviewer(entry))
+          .filter((entry): entry is Reviewer => entry !== undefined)
+      : [];
+  }
+  if (groupsCache === undefined) {
+    const parsed = await readJson(groupsFile());
+    groupsCache = Array.isArray(parsed)
+      ? parsed
+          .map((entry) => normalizeGroup(entry))
+          .filter((entry): entry is Group => entry !== undefined)
+      : [];
   }
 }
 
-/** 保存某个会话的选择（按会话 id 覆盖）。 */
+// ------------------------------------------------------------------ 审查员 ---
+
+export async function listReviewers(): Promise<Reviewer[]> {
+  await ensureGlobal();
+  return reviewersCache ?? [];
+}
+
+function persistReviewers(reviewers: Reviewer[]): Reviewer[] {
+  reviewersCache = reviewers;
+  void serialized('global', () => persistJson(reviewersFile(), reviewers));
+  return reviewers;
+}
+
+/** 新建或更新一条审查员（按 id 区分；改名不影响内部引用）。 */
+export function upsertReviewer(input: ReviewerInput, id?: string): Promise<Reviewer[]> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    const current = [...(reviewersCache ?? [])];
+    const index = id ? current.findIndex((reviewer) => reviewer.id === id) : -1;
+
+    if (index >= 0 && current[index]) {
+      current[index] = { ...(current[index] as Reviewer), ...input };
+      return persistReviewers(current);
+    }
+
+    current.push({ id: randomUUID(), ...input });
+    return persistReviewers(current);
+  });
+}
+
+export function deleteReviewer(id: string): Promise<Reviewer[]> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    return persistReviewers((reviewersCache ?? []).filter((reviewer) => reviewer.id !== id));
+  });
+}
+
+export function setReviewerEnabled(id: string, enabled: boolean): Promise<Reviewer[]> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    return persistReviewers(
+      (reviewersCache ?? []).map((reviewer) => (reviewer.id === id ? { ...reviewer, enabled } : reviewer)),
+    );
+  });
+}
+
+// ------------------------------------------------------------------ 审查组 ---
+
+export async function listGroups(): Promise<Group[]> {
+  await ensureGlobal();
+  return groupsCache ?? [];
+}
+
+/** 组保存后的完整状态。 */
+export interface GroupSaveResult {
+  groups: Group[];
+  reviewers: Reviewer[];
+}
+
+export function saveGroup(
+  input: GroupInput,
+  options: { id?: string; reviewerIds: readonly string[] },
+): Promise<GroupSaveResult> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    const groups = [...(groupsCache ?? [])];
+    const index = options.id ? groups.findIndex((group) => group.id === options.id) : -1;
+
+    let group: Group;
+    if (index >= 0 && groups[index]) {
+      group = { ...(groups[index] as Group), ...input };
+      groups[index] = group;
+    } else {
+      group = { id: randomUUID(), ...input };
+      groups.push(group);
+    }
+
+    groupsCache = groups;
+    await persistJson(groupsFile(), groups);
+
+    const membership = applyGroupMembership(reviewersCache ?? [], group.id, options.reviewerIds);
+    if (membership.changed) persistReviewers(membership.reviewers);
+
+    return { groups, reviewers: membership.reviewers };
+  });
+}
+
+export function deleteGroup(id: string): Promise<Group[]> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    const groups = (groupsCache ?? []).filter((group) => group.id !== id);
+    const ungrouped = (reviewersCache ?? []).map((reviewer) => {
+      if (reviewer.groupId !== id) return reviewer;
+      const { groupId: _dropped, ...rest } = reviewer;
+      return rest as Reviewer;
+    });
+
+    groupsCache = groups;
+    await persistJson(groupsFile(), groups);
+    persistReviewers(ungrouped);
+    return groups;
+  });
+}
+
+export function setGroupEnabled(id: string, enabled: boolean): Promise<Group[]> {
+  return serialized('global', async () => {
+    await ensureGlobal();
+    const next = (groupsCache ?? []).map((group) => (group.id === id ? { ...group, enabled } : group));
+    groupsCache = next;
+    await persistJson(groupsFile(), next);
+    return next;
+  });
+}
+
+// --------------------------------------------------------------- 会话选择 ---
+
+export async function readSessionSelection(sessionId: string): Promise<SessionSelection | undefined> {
+  if (!sessionId) return undefined;
+  if (!selectionCache.has(sessionId)) {
+    const parsed = await readJson(selectionFile(sessionId));
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      selectionCache.set(sessionId, null);
+    } else {
+      const record = parsed as Record<string, unknown>;
+      selectionCache.set(sessionId, {
+        groupIds: stringList(record.groupIds),
+        reviewerIds: stringList(record.reviewerIds),
+        excludedReviewerIds: stringList(record.excludedReviewerIds),
+      });
+    }
+  }
+  return selectionCache.get(sessionId) ?? undefined;
+}
+
 export function saveSessionSelection(
   sessionId: string,
   selection: SessionSelection,
@@ -350,37 +260,105 @@ export function saveSessionSelection(
     reviewerIds: stringList(selection.reviewerIds),
     excludedReviewerIds: stringList(selection.excludedReviewerIds),
   };
+  selectionCache.set(sessionId, normalized);
 
-  return serialized(async () => {
-    let map: Record<string, unknown> = {};
-    try {
-      const parsed = JSON.parse(await readFile(selectionsFile(), 'utf8')) as unknown;
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        map = parsed as Record<string, unknown>;
-      }
-    } catch {
-      // 首次保存：文件还不存在
-    }
-
-    map[sessionId] = { ...normalized, updatedAt: new Date().toISOString() };
-    await persistJson(selectionsFile(), map);
+  return serialized(sessionId, async () => {
+    await persistJson(selectionFile(sessionId), normalized);
     return normalized;
   });
 }
 
-/** 清掉某个会话的选择，回到「沿用全局启用状态」。 */
 export function clearSessionSelection(sessionId: string): Promise<void> {
-  return serialized(async () => {
-    let parsed: unknown;
-    try {
-      parsed = JSON.parse(await readFile(selectionsFile(), 'utf8'));
-    } catch {
-      return; // 没有文件 = 本来就没有选择
+  selectionCache.set(sessionId, null);
+  return serialized(sessionId, async () => {
+    await rm(selectionFile(sessionId), { force: true });
+  });
+}
+
+// --------------------------------------------------------------- 会话状态 ---
+
+export interface ReviewerPrep {
+  /** 准备时的审查员实质字段快照（目的 / 判定条件 / 工具审查提示词 / 目标范围）。 */
+  reviewerSnapshot: string;
+  /** 准备时本会话工具目录的代数；代数变了就说明出现了新工具，要重算。 */
+  preparedGeneration: number;
+  preparedTurn: number;
+  bootId: string;
+  /** 该审查员要审的工具清单（准备产物）。 */
+  tools: string[];
+  status: 'ok' | 'failed';
+}
+
+export interface MemberVerdict {
+  include: boolean;
+  status: 'ok' | 'failed';
+  turn: number;
+  bootId: string;
+}
+
+export interface SessionState {
+  reviewers: Record<string, ReviewerPrep>;
+  members: Record<string, Record<string, MemberVerdict>>;
+}
+
+export async function readSessionState(sessionId: string): Promise<SessionState> {
+  const empty: SessionState = { reviewers: {}, members: {} };
+  if (!sessionId) return empty;
+  const cached = stateCache.get(sessionId);
+  if (cached) return cached;
+
+  const parsed = await readJson(stateFile(sessionId));
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    stateCache.set(sessionId, empty);
+    return empty;
+  }
+  const record = parsed as Record<string, unknown>;
+
+  const reviewers: Record<string, ReviewerPrep> = {};
+  const rawReviewers = record.reviewers;
+  if (rawReviewers && typeof rawReviewers === 'object' && !Array.isArray(rawReviewers)) {
+    for (const [id, value] of Object.entries(rawReviewers as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object') continue;
+      const item = value as Record<string, unknown>;
+      reviewers[id] = {
+        reviewerSnapshot: typeof item.reviewerSnapshot === 'string' ? item.reviewerSnapshot : '',
+        preparedGeneration: typeof item.preparedGeneration === 'number' ? item.preparedGeneration : 0,
+        preparedTurn: typeof item.preparedTurn === 'number' ? item.preparedTurn : 0,
+        bootId: typeof item.bootId === 'string' ? item.bootId : '',
+        tools: stringList(item.tools),
+        status: item.status === 'ok' ? 'ok' : 'failed',
+      };
     }
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
-    const map = parsed as Record<string, unknown>;
-    if (!(sessionId in map)) return;
-    delete map[sessionId];
-    await persistJson(selectionsFile(), map);
+  }
+
+  const members: Record<string, Record<string, MemberVerdict>> = {};
+  const rawMembers = record.members;
+  if (rawMembers && typeof rawMembers === 'object' && !Array.isArray(rawMembers)) {
+    for (const [reviewerId, value] of Object.entries(rawMembers as Record<string, unknown>)) {
+      if (!value || typeof value !== 'object' || Array.isArray(value)) continue;
+      const verdicts: Record<string, MemberVerdict> = {};
+      for (const [memberId, verdict] of Object.entries(value as Record<string, unknown>)) {
+        if (!verdict || typeof verdict !== 'object' || Array.isArray(verdict)) continue;
+        const item = verdict as Record<string, unknown>;
+        verdicts[memberId] = {
+          include: item.include === true,
+          status: item.status === 'ok' ? 'ok' : 'failed',
+          turn: typeof item.turn === 'number' ? item.turn : 0,
+          bootId: typeof item.bootId === 'string' ? item.bootId : '',
+        };
+      }
+      members[reviewerId] = verdicts;
+    }
+  }
+
+  const state: SessionState = { reviewers, members };
+  stateCache.set(sessionId, state);
+  return state;
+}
+
+export function writeSessionState(sessionId: string, state: SessionState): Promise<void> {
+  stateCache.set(sessionId, state);
+  return serialized(sessionId, async () => {
+    await persistJson(stateFile(sessionId), state);
   });
 }

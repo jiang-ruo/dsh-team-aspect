@@ -126,11 +126,6 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
         return undefined;
       },
     },
-    tools: {
-      getAll() {
-        return [];
-      },
-    },
     effect(fn) {
       fn();
     },
@@ -226,9 +221,7 @@ const stageOneReviewer = (over: Partial<Reviewer> = {}): Reviewer => ({
   criteria: '删除或越界写入算违反',
   toolPrompt: '会执行命令或写文件的工具',
   targets: [],
-  enabled: true,
-  createdAt: '2026-12-26T00:00:00.000Z',
-  ...over,
+  enabled: true,  ...over,
 });
 
 /** 只会回答「挑 pwsh」的假模型。 */
@@ -274,6 +267,36 @@ test('阶段一：审查员签名只对实质字段变化敏感，改名不算',
   );
 });
 
+test('阶段一：比集合不比数量——数量相同但换了工具也要重算', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer()],
+    bootId: 'boot-1',
+  };
+
+  const first = await prepareReviewers({ ...base, catalog: CATALOG, state: emptyState(), turn: 1 });
+  assert.equal(calls, 1);
+
+  // 数量一样（3 个），但换掉了一个工具名 → 出现「没见过」的名字，必须重算
+  const swapped = [
+    { name: 'pwsh', description: '执行命令' },
+    { name: 'read', description: '读文件' },
+    { name: 'write_other', description: '另一个写工具' },
+  ];
+  const second = await prepareReviewers({ ...base, catalog: swapped, generation: 2, state: first.state, turn: 2 });
+  assert.equal(calls, 2, '数量没变但内容变了也要重算');
+  assert.equal(second.events[0]?.reason, 'new-tools');
+});
+
 test('阶段一：首次生成 → 复用 → 新工具出现才重算', async () => {
   let calls = 0;
   const llm: LlmLike = {
@@ -285,19 +308,19 @@ test('阶段一：首次生成 → 复用 → 新工具出现才重算', async (
   };
   const base = { llm, route: { provider: 'p', model: 'm' }, reviewers: [stageOneReviewer()] };
 
-  const first = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, state: emptyState() });
+  const first = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, generation: 1, state: emptyState() });
   assert.equal(calls, 1);
   assert.equal(first.changed, true);
   assert.deepEqual(first.toolLists.get('r1'), ['pwsh']);
   assert.equal(first.state.reviewers.r1?.status, 'ok');
-  assert.equal(first.state.reviewers.r1?.preparedCatalogSize, CATALOG.length);
+  assert.equal(first.state.reviewers.r1?.preparedGeneration, 1);
   assert.equal(first.events[0]?.reason, 'new');
 
-  const second = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, state: first.state });
+  const second = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG, generation: 1, state: first.state });
   assert.equal(calls, 1, '没新增工具就复用');
   assert.equal(second.changed, false);
 
-  const removed = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG.slice(0, 2), state: first.state });
+  const removed = await prepareReviewers({ ...base, bootId: 'boot-1', catalog: CATALOG.slice(0, 2), generation: 1, state: first.state });
   assert.equal(calls, 1, '删工具不重算');
   assert.equal(removed.changed, false);
 
@@ -305,6 +328,7 @@ test('阶段一：首次生成 → 复用 → 新工具出现才重算', async (
     ...base,
     bootId: 'boot-1',
     catalog: [...CATALOG, { name: 'delete', description: '删除文件' }],
+    generation: 2,
     state: first.state,
   });
   assert.equal(calls, 2);
@@ -324,6 +348,7 @@ test('阶段一：失败后要「再走过十轮」才重试', async () => {
     route: { provider: 'p', model: 'm' },
     reviewers: [stageOneReviewer()],
     catalog: CATALOG,
+    generation: 1,
   };
 
   const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState(), turn: 1 });
@@ -355,6 +380,7 @@ test('阶段一：换一次装载（会话下次激活）也重试失败项', as
     route: { provider: 'p', model: 'm' },
     reviewers: [stageOneReviewer()],
     catalog: CATALOG,
+    generation: 1,
   };
 
   const first = await prepareReviewers({ ...base, bootId: 'boot-1', state: emptyState(), turn: 3 });
@@ -383,10 +409,11 @@ test('阶段一：模型返回空清单按失败处理', async () => {
     reviewers: [stageOneReviewer()],
     bootId: 'boot-1',
     catalog: CATALOG,
+    generation: 1,
     state: emptyState(),
   });
   assert.equal(result.state.reviewers.r1?.status, 'failed');
-  assert.match(result.state.reviewers.r1?.error ?? '', /未挑出任何工具/);
+  assert.equal(result.toolLists.size, 0, '空清单不产出工具清单');
 });
 
 test('阶段一：提示词型目标的成员纳入只判一次并缓存', async () => {
@@ -404,6 +431,7 @@ test('阶段一：提示词型目标的成员纳入只判一次并缓存', async
     route: { provider: 'p', model: 'm' },
     reviewers: [reviewer],
     catalog: CATALOG,
+    generation: 1,
     identity: { kind: 'subagent' as const, id: 'child-1', label: 'agent-teams:t1:tester' },
   };
 
@@ -415,6 +443,40 @@ test('阶段一：提示词型目标的成员纳入只判一次并缓存', async
   const again = await prepareReviewers({ ...base, bootId: 'boot-1', state: first.state });
   assert.equal(calls, 2, '同一成员不重复判');
   assert.equal(again.changed, false);
+});
+
+test('阶段一：还没有工具集 → 什么都不做；下一轮工具集出现即自然重算', async () => {
+  let calls = 0;
+  const llm: LlmLike = {
+    async *stream() {
+      calls += 1;
+      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    },
+  };
+  const base = {
+    llm,
+    route: { provider: 'p', model: 'm' },
+    reviewers: [stageOneReviewer()],
+    bootId: 'boot-1',
+  };
+
+  const noTools = await prepareReviewers({ ...base, catalog: [], state: emptyState(), turn: 1 });
+  assert.equal(calls, 0, '没有工具集不该请求模型');
+  assert.equal(noTools.changed, false);
+  assert.equal(noTools.state.reviewers.r1, undefined, '不写失败，什么都不留');
+
+  // 下一轮工具集出现了（条目数 0 → N） → 自然触发重算
+  const withTools = await prepareReviewers({
+    ...base,
+    catalog: CATALOG,
+    generation: 1,
+    state: noTools.state,
+    turn: 2,
+  });
+  assert.equal(calls, 1);
+  assert.equal(withTools.state.reviewers.r1?.status, 'ok');
+  assert.deepEqual(withTools.toolLists.get('r1'), ['pwsh']);
 });
 
 test('阶段一：工具审查提示词为空 → 所有工具都要审，且不问模型', async () => {
@@ -432,6 +494,7 @@ test('阶段一：工具审查提示词为空 → 所有工具都要审，且不
     reviewers: [stageOneReviewer({ toolPrompt: '' })],
     bootId: 'boot-1',
     catalog: CATALOG,
+    generation: 1,
     state: emptyState(),
   });
 
@@ -454,6 +517,7 @@ test('阶段一：成员纳入判不出来 → 不纳入并标记失败，十轮
     route: { provider: 'p', model: 'm' },
     reviewers: [reviewer],
     catalog: CATALOG,
+    generation: 1,
     identity: { kind: 'subagent' as const, id: 'child-1', label: 'tester' },
   };
 
@@ -488,6 +552,7 @@ test('阶段一：提示词型目标对主会话也要判一次', async () => {
     reviewers: [reviewer],
     bootId: 'boot-1',
     catalog: CATALOG,
+    generation: 1,
     state: emptyState(),
     identity: { kind: 'root', id: 'root-1' },
   });
@@ -506,9 +571,7 @@ test('审查员命中：会话生效 + 工具清单 + 目标三者都满足', ()
     criteria: '删除 .log 算违反',
     toolPrompt: '会执行命令或写文件的工具',
     targets: [{ kind: 'all' }],
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  };
+    enabled: true,  };
   const call = { name: 'pwsh', arguments: { command: 'Get-ChildItem' } };
   const root: AgentIdentity = { kind: 'root', id: 'root-1' };
 
@@ -529,7 +592,7 @@ test('审查员命中：会话生效 + 工具清单 + 目标三者都满足', ()
 });
 
 test('审查组：组停用时组内成员整体失效，未分组独立生效', () => {
-  const group: Group = { id: 'g1', name: '写文件前必审', enabled: false, createdAt: '2026-12-26T00:00:00.000Z' };
+  const group: Group = { id: 'g1', name: '写文件前必审', enabled: false };
   const inGroup: Reviewer = {
     id: 'r1',
     name: '日志守卫',
@@ -538,9 +601,7 @@ test('审查组：组停用时组内成员整体失效，未分组独立生效',
     toolPrompt: '任意工具',
     targets: [],
     groupId: 'g1',
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  };
+    enabled: true,  };
   const { groupId: _dropped, ...rest } = inGroup;
   const standalone: Reviewer = rest;
 
@@ -552,7 +613,7 @@ test('审查组：组停用时组内成员整体失效，未分组独立生效',
 });
 
 test('审查组：activeReviewers 过滤掉停用组的成员', () => {
-  const group: Group = { id: 'g1', name: '组A', enabled: false, createdAt: '2026-12-26T00:00:00.000Z' };
+  const group: Group = { id: 'g1', name: '组A', enabled: false };
   const reviewer: Reviewer = {
     id: 'r1',
     name: '日志守卫',
@@ -561,9 +622,7 @@ test('审查组：activeReviewers 过滤掉停用组的成员', () => {
     toolPrompt: '会执行命令或写文件的工具',
     targets: [],
     groupId: 'g1',
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  };
+    enabled: true,  };
   const call = { name: 'pwsh', arguments: {} };
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
 
@@ -584,9 +643,7 @@ test('组拉人：选中的移入本组，取消的移出，别的组不受影�
     toolPrompt: '任意工具',
     targets: [],
     ...(groupId ? { groupId } : {}),
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  });
+    enabled: true,  });
 
   const before = [make('a'), make('b', 'g1'), make('c', 'g2')];
   const result = applyGroupMembership(before, 'g1', ['a']);
@@ -610,9 +667,7 @@ test('会话级选择：审查组与审查员可混选，未设置的会话全�
     toolPrompt: '会执行命令或写文件的工具',
     targets: [],
     ...(groupId ? { groupId } : {}),
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  });
+    enabled: true,  });
 
   const inGroup1 = make('r1', 'g1');
   const inGroup2 = make('r2', 'g2');
@@ -654,9 +709,7 @@ test('排除优先于单个选中：同时出现时按排除处理', () => {
     toolPrompt: '任意工具',
     targets: [],
     groupId: 'g1',
-    enabled: true,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  };
+    enabled: true,  };
   assert.equal(
     isSelectedInSession(reviewer, { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: ['r1'] }),
     false,
@@ -671,9 +724,7 @@ test('会话选择优先于全局开关：全局停用的审查员在会话里�
     criteria: 'c',
     toolPrompt: '会执行命令或写文件的工具',
     targets: [],
-    enabled: false,
-    createdAt: '2026-12-26T00:00:00.000Z',
-  };
+    enabled: false,  };
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
   const selection = { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: [] };
 

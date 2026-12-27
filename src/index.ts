@@ -14,15 +14,21 @@ import { registerReviewerRoutes } from './api/reviewers.ts';
 import type { WebServerLike } from './api/reviewers.ts';
 import { appendJudgeRecord, appendStageOneRecord, toJudgeRecord } from './audit/judge-log.ts';
 import { LOG_PREFIX, PLUGIN_NAME } from './constants.ts';
+import { knownRoute, noteRoute } from './context/route.ts';
+import { knownTools, noteTools } from './context/tools-memory.ts';
 import { isHumanMessage, textOfMessage } from './context/store.ts';
 import {
+  agentOf,
   beginTurn,
+  claimToolsCapture,
+  noteAgent,
   isTracked,
   materialOf,
   noteCall,
   noteReasoning,
   noteReply,
   noteResult,
+  turnOf,
 } from './context/turn.ts';
 import { argumentsText } from './util/text.ts';
 import type { AgentLike } from './types/agent.ts';
@@ -87,10 +93,6 @@ export interface HostContext {
   };
   llm: LlmLike;
   webServer: WebServerLike;
-  /** 工具注册表：阶段一取「当前完整工具列表」。 */
-  tools: {
-    getAll(): readonly ToolCatalogEntry[];
-  };
   /** 绑定到插件生命周期的副作用；返回的清理函数在卸载/重载时执行。 */
   effect(fn: () => (() => void) | void, label?: string): void;
   on<A extends unknown[]>(
@@ -126,6 +128,7 @@ export function apply(ctx: HostContext): void {
       const agent = payload.agent as AgentLike | undefined;
       const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
       if (sessionId) {
+        noteAgent(sessionId, agent as object);
         const userTexts = (payload.messages ?? [])
           .filter(isHumanMessage)
           .map(textOfMessage)
@@ -134,15 +137,6 @@ export function apply(ctx: HostContext): void {
       }
     } catch (error) {
       ctx.logger.warn(`${LOG_PREFIX} turn buffer init failed: ${String(error)}`);
-    }
-
-    // 阶段一的主触发点：每轮会话开始时准备一次（同一轮只做一次）。
-    try {
-      const agent = payload.agent as AgentLike | undefined;
-      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
-      if (sessionId) await prepareForTurn(ctx, sessionId, agent, payload.turn, bootId);
-    } catch (error) {
-      ctx.logger.warn(`${LOG_PREFIX} stage-one prepare failed: ${String(error)}`);
     }
 
     return next();
@@ -180,8 +174,25 @@ export function apply(ctx: HostContext): void {
   );
 
   // 旁听本轮模型流：累积思考与可见回复（只记跟踪中的会话；判定器自己的调用不带 sessionId）。
-  ctx.on('llm/stream', (options: { sessionId?: unknown }, next: () => AsyncIterable<StreamChunkLike>) => {
+  ctx.on(
+    'llm/stream',
+    (
+      options: { sessionId?: unknown; provider?: unknown; model?: unknown; tools?: unknown },
+      next: () => AsyncIterable<StreamChunkLike>,
+    ) => {
     const sessionId = typeof options?.sessionId === 'string' ? options.sessionId : '';
+    // 顺路记下这个会话实际用的路由：pre-step 早于请求头落地时用它兜底。
+    if (sessionId) {
+      noteRoute(sessionId, options.provider, options.model);
+      // 每轮只采一次工具集：用户请求后那次模型请求才算「本轮开始」，
+      // 同一轮里后续的 AI 步骤不再重复采集、也不再重新准备。
+      if (isTracked(sessionId) && claimToolsCapture(sessionId)) {
+        const toolCount = noteTools(sessionId, options.tools);
+        // 激活阶段一：不阻塞模型流，结果给闸门等着用。
+        schedulePrepare(ctx, sessionId, bootId, toolCount);
+      }
+    }
+
     const upstream = next();
     if (!sessionId || !isTracked(sessionId)) return upstream;
 
@@ -192,7 +203,8 @@ export function apply(ctx: HostContext): void {
         yield chunk;
       }
     })();
-  });
+    },
+  );
 
   // 工具结果：回填到本轮调用记录。
   ctx.on('tools/result', (exec: ToolCall, result: { isError?: unknown } | undefined) => {
@@ -233,13 +245,12 @@ async function gate(
     return undefined;
   }
 
-  // ---- 阶段一：兜底 ----
-  // 主触发点是每轮开始时的 agent/pre-step；这里的兜底只在本轮还没准备过时补一次
-  // （例如用户在会话中途刚启用某个审查员/审查组）。
-  const prepared = sessionId ? preparedTurns.get(sessionId) : undefined;
-  const stale = !prepared || prepared.turn !== (turn ?? 0) || prepared.epoch !== currentEpoch();
-  if (sessionId && stale) {
-    await prepareForTurn(ctx, sessionId, agent, turn, bootId);
+  // ---- 阶段一：等待 ----
+  // 准备只由「用户请求后的第一次模型请求」激活；闸门这里仅等它完成，
+  // 不自己发起（否则又变成「用到才准备」，与设计相悖）。
+  if (sessionId) {
+    const pending = pendingPrepares.get(sessionId);
+    if (pending) await pending;
   }
 
   // ---- 阶段二：同步筛选（只读会话状态，不调模型）----
@@ -266,9 +277,34 @@ async function gate(
   });
 }
 
+/** 每个会话正在进行的阶段一准备；闸门会 await 它，但不会自己发起。 */
+const pendingPrepares = new Map<string, Promise<void>>();
+
+/**
+ * 用户请求后的第一次模型请求里调用：工具集已到手 → 激活阶段一。
+ * 不阻塞模型流；闸门在需要时会等这个 Promise。
+ */
+function schedulePrepare(ctx: HostContext, sessionId: string, bootId: string, toolCount: number): void {
+  if (toolCount <= 0) return;
+  if (pendingPrepares.has(sessionId)) return; // 本轮已在准备
+
+  const agent = agentOf(sessionId) as AgentLike | undefined;
+  const task = (async () => {
+    try {
+      await prepareForTurn(ctx, sessionId, agent, turnOf(sessionId), bootId);
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} stage-one prepare failed: ${String(error)}`);
+    } finally {
+      pendingPrepares.delete(sessionId);
+    }
+  })();
+
+  pendingPrepares.set(sessionId, task);
+}
+
 /**
  * 阶段一的主实现：为「本会话本轮」准备一次。
- * 每轮开始（agent/pre-step）调用；会话中途启用审查员时由闸门兜底再调一次。
+ * 触发点只有一个：用户请求后的第一次模型请求（见 schedulePrepare）。
  */
 async function prepareForTurn(
   ctx: HostContext,
@@ -297,15 +333,25 @@ async function prepareForTurn(
   }
 
   const route = resolveRoute(agent);
-  if (!route) return; // 没有路由就先不标记，等下一次拿到路由再准备。
+  if (!route) {
+    return; // 没有路由就先不标记，等下一次拿到路由再准备。
+  }
 
   // 工具目录全局、只增不减：顺手并入当前工具，新审查员就有一份全量清单可用。
-  const catalog = await mergeToolCatalog(safeCatalog(ctx));
+  // 工具集只能来自「本会话模型请求里实际带的 tools」。
+  // 本轮还没观察到（例如全新会话的第一轮）就什么都不做：下一轮请求发生过自然会有。
+  const observed = knownTools(sessionId);
+  if (observed.length === 0) {
+    return;
+  }
+  const catalogState = await mergeToolCatalog(sessionId, observed);
+  const catalog = catalogState.entries;
   const prepared = await prepareReviewers({
     llm: ctx.llm,
     route,
     reviewers: candidates,
     catalog,
+    generation: catalogState.generation,
     state: await readSessionState(sessionId),
     turn: wanted,
     bootId,
@@ -337,16 +383,6 @@ function deadReason(names: readonly string[]): string {
     `被审计拦截：该审查员由用户显式授权启用${who}。\n` +
     '这次调用已经复审过，解释未被采信；同一调用不再给解释机会。'
   );
-}
-
-/** 取当前工具列表；读失败当作空（阶段一也就无法准备，等于放行）。 */
-function safeCatalog(ctx: HostContext): readonly ToolCatalogEntry[] {
-  try {
-    return ctx.tools.getAll();
-  } catch (error) {
-    ctx.logger.warn(`${LOG_PREFIX} tool catalog read failed: ${String(error)}`);
-    return [];
-  }
 }
 
 /** 解析发起调用的 agent 身份（子 agent 才读一次显示名）。 */
@@ -384,8 +420,13 @@ function resolveRoute(agent: AgentLike | undefined): Route | undefined {
   const config = agent?.session?.requestHeader?.()?.config;
   const provider = typeof config?.provider === 'string' ? config.provider : '';
   const model = typeof config?.model === 'string' ? config.model : '';
-  if (!provider || !model) return undefined;
-  return { provider, model };
+  if (provider && model) return { provider, model };
+
+  // 新会话第一个请求之前没有请求头：用旁听记下的路由兜底。
+  const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+  const remembered = sessionId ? knownRoute(sessionId) : undefined;
+  
+  return remembered;
 }
 
 function toSubject(reviewer: Reviewer): ReviewSubject {

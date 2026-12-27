@@ -22,7 +22,6 @@ export interface Reviewer {
   /** 所属审查组；缺省表示未分组。 */
   groupId?: string;
   enabled: boolean;
-  createdAt: string;
 }
 
 /** 一个审查组：可整体启停。 */
@@ -30,7 +29,6 @@ export interface Group {
   id: string;
   name: string;
   enabled: boolean;
-  createdAt: string;
 }
 
 /** 会话级选择：本会话启用哪些审查组 / 审查员（可混选）。 */

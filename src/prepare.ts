@@ -24,6 +24,7 @@ import type { MemberVerdict, SessionState } from './reviewers/store.ts';
 /** 失败后重试所需的最小轮次间隔（需求 §4A.6「该会话再走过十轮」）。 */
 export const RETRY_AFTER_TURNS = 10;
 
+
 /** 阶段一写进审计日志的事件（只给人看）。 */
 export interface StageOneEvent {
   at: string;
@@ -88,8 +89,10 @@ export async function prepareReviewers(options: {
   llm: LlmLike;
   route: Route;
   reviewers: readonly Reviewer[];
-  /** 全局工具目录（只增不减，含描述）。 */
+  /** 本会话工具目录（只增不减，含描述）。 */
   catalog: readonly ToolCatalogEntry[];
+  /** 本会话目录的代数：出现新工具就 +1。缺省按 0。 */
+  generation?: number;
   state: SessionState;
   /** 本次调用的轮次，用于「再过十轮」重试。 */
   turn?: number;
@@ -102,7 +105,8 @@ export async function prepareReviewers(options: {
 }): Promise<PrepareOutcome> {
   const now = options.now ?? Date.now;
   const turn = options.turn ?? 0;
-  const catalogSize = options.catalog.length;
+  const generation = options.generation ?? 0;
+  const toolNames = options.catalog.map((tool) => tool.name);
   const toolLists = new Map<string, string[]>();
   const events: StageOneEvent[] = [];
   let changed = false;
@@ -112,14 +116,20 @@ export async function prepareReviewers(options: {
     members: { ...options.state.members },
   };
 
+  // 本会话还没有任何工具集（请求还没发生过）：这一轮什么都不做。
+  // 工具目录只增不减，下一轮一旦拿到工具集，条目数从 0 变大就会自然触发重算。
+  if (options.catalog.length === 0) {
+    return { toolLists, memberVerdicts: new Map(), events, changed: false, state };
+  }
+
   for (const reviewer of options.reviewers) {
     const signature = reviewerSignature(reviewer);
     const previous = state.reviewers[reviewer.id];
 
     let reason: StageOneEvent['reason'];
     if (!previous) reason = 'new';
-    else if (previous.reviewerSignature !== signature) reason = 'reviewer-changed';
-    else if (catalogSize > previous.preparedCatalogSize) reason = 'new-tools';
+    else if (previous.reviewerSnapshot !== signature) reason = 'reviewer-changed';
+    else if (previous.preparedGeneration !== generation) reason = 'new-tools';
     else if (
       previous.status === 'failed' &&
       (previous.bootId !== options.bootId || turnGapReached(previous.preparedTurn, turn))
@@ -136,13 +146,12 @@ export async function prepareReviewers(options: {
       const at = new Date(now()).toISOString();
       const tools = options.catalog.map((tool) => tool.name);
       state.reviewers[reviewer.id] = {
-        reviewerSignature: signature,
-        preparedCatalogSize: catalogSize,
+        reviewerSnapshot: signature,
+        preparedGeneration: generation,
         preparedTurn: turn,
         bootId: options.bootId,
         tools,
         status: 'ok',
-        preparedAt: at,
       };
       toolLists.set(reviewer.id, tools);
       events.push({
@@ -169,27 +178,24 @@ export async function prepareReviewers(options: {
 
       if (result.status === 'ok' && result.tools.length > 0) {
         state.reviewers[reviewer.id] = {
-          reviewerSignature: signature,
-          preparedCatalogSize: catalogSize,
+          reviewerSnapshot: signature,
+          preparedGeneration: generation,
           preparedTurn: turn,
           bootId: options.bootId,
           tools: result.tools,
           status: 'ok',
-          preparedAt: at,
         };
         toolLists.set(reviewer.id, result.tools);
         events.push({ ...base, kind: 'tool-list', tools: result.tools, elapsedMs: result.elapsedMs });
       } else {
         const error = result.status === 'ok' ? '模型未挑出任何工具' : (result.error ?? result.status);
         state.reviewers[reviewer.id] = {
-          reviewerSignature: signature,
-          preparedCatalogSize: catalogSize,
+          reviewerSnapshot: signature,
+          preparedGeneration: generation,
           preparedTurn: turn,
           bootId: options.bootId,
           tools: [],
           status: 'failed',
-          error,
-          preparedAt: at,
         };
         events.push({ ...base, kind: 'failure', error, elapsedMs: result.elapsedMs });
       }
@@ -232,7 +238,7 @@ export async function prepareReviewers(options: {
     };
 
     if (decision.status === 'ok' && decision.include !== undefined) {
-      verdicts[options.identity.id] = { include: decision.include, status: 'ok', turn, bootId: options.bootId, at };
+      verdicts[options.identity.id] = { include: decision.include, status: 'ok', turn, bootId: options.bootId };
       events.push({
         ...{ at, reviewerId: reviewer.id, reviewerName: reviewer.name },
         kind: 'member-verdict',
@@ -241,7 +247,7 @@ export async function prepareReviewers(options: {
       });
     } else {
       // 判不出来 → 不纳入，标记失败等重试。
-      verdicts[options.identity.id] = { include: false, status: 'failed', turn, bootId: options.bootId, at };
+      verdicts[options.identity.id] = { include: false, status: 'failed', turn, bootId: options.bootId };
       events.push({
         ...{ at, reviewerId: reviewer.id, reviewerName: reviewer.name },
         kind: 'member-verdict',

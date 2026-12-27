@@ -29,9 +29,14 @@ export interface TurnBuffer {
   calls: TurnCall[];
   /** callId → 该调用在 calls 里的下标，用于回填结果。 */
   index: Map<string, number>;
+  /** 本轮是否已经采集过工具集（同一轮只采一次）。 */
+  toolsCaptured?: boolean;
 }
 
 const buffers = new Map<string, TurnBuffer>();
+
+/** sessionId → 最近一次 pre-step 里的 agent 对象（阶段一准备时需要它）。 */
+const agents = new Map<string, object>();
 
 function emptyBuffer(): TurnBuffer {
   return { userTexts: [], thinking: [], replies: [], calls: [], index: new Map() };
@@ -99,6 +104,33 @@ export function noteResult(sessionId: string, callId: string, outcome: 'ok' | 'e
   if (call) call.outcome = outcome;
 }
 
+/** 记下本会话的 agent，供后续（请求后激活）取用。 */
+export function noteAgent(sessionId: string, agent: object): void {
+  if (sessionId && agent) agents.set(sessionId, agent);
+}
+
+/** 取本会话的 agent。 */
+export function agentOf(sessionId: string): object | undefined {
+  return agents.get(sessionId);
+}
+
+/** 取本会话当前轮次（没开始过返回 undefined）。 */
+export function turnOf(sessionId: string): number | undefined {
+  return buffers.get(sessionId)?.turn;
+}
+
+/**
+ * 标记「本轮的工具集已经采集过」。
+ * 返回 true 表示这是本轮第一次请求（应当采集并激活阶段一）；
+ * 同一轮里后续的 AI 步骤返回 false，不再重复采集与准备。
+ */
+export function claimToolsCapture(sessionId: string): boolean {
+  const buffer = bufferOf(sessionId);
+  if (buffer.toolsCaptured) return false;
+  buffer.toolsCaptured = true;
+  return true;
+}
+
 /** 判定用的快照：本轮用户输入 / 思考 / 回复 / 已发生调用（原样）。 */
 export interface TurnMaterial {
   userTexts: string[];
@@ -121,4 +153,5 @@ export function materialOf(sessionId: string): TurnMaterial {
 /** 清空某会话（测试用）。 */
 export function resetTurn(sessionId: string): void {
   buffers.delete(sessionId);
+  agents.delete(sessionId);
 }

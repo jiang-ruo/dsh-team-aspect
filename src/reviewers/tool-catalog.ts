@@ -1,86 +1,112 @@
-// 全局工具目录：只增不减。
+// 本会话的工具目录：一个会话一份，只增不减。
 //
-// 需求 §4A.2：阶段一要把「当前可用工具」连同**描述**一起交给模型，让它按用途判断，
-// 而不是靠名字猜。工具会随插件增减，所以维护一份全局快照：
-//   · 见到新名字 → 追加（名字 + 描述）；
-//   · 工具被移除 → 不删（历史清单还要用，且删除不该触发重算）；
-//   · 同名工具再次出现 → 不重复追加。
+// 工具来自「本会话模型请求里实际带的 tools」（不是注册表根视图）。
+//   · 见到新名字 → 追加（名字 + 描述），并把「代数（generation）」+1；
+//   · 工具被移除 → 不删；同名再出现 → 不重复追加、代数不变。
 //
-// 新审查员准备时直接用这份目录，等于一次匹配就是全量。
+// 审查员侧不再各存一份名字快照：谁准备好了就记下当时的代数，
+// 代数一变（＝目录里出现了新工具）全部视为过期，下一轮统一重算。
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 
 import type { ToolCatalogEntry } from '../judge/stage-one.ts';
-import { configDir } from './store.ts';
+import { sessionDir, sessionToolsFile } from './store.ts';
 
-/** 工具目录文件。 */
-export function toolCatalogFile(): string {
-  return path.join(configDir(), 'tools.json');
+/** 目录里的一条：工具名 + 描述。 */
+export interface CatalogEntry extends ToolCatalogEntry {}
+
+/** 本会话目录的内存镜像：entries + 代数。 */
+interface CatalogState {
+  generation: number;
+  entries: CatalogEntry[];
 }
 
-/** 目录里的一条：工具名 + 描述 + 首次见到的时间。 */
-export interface CatalogEntry extends ToolCatalogEntry {
-  firstSeenAt: string;
-}
+const cache = new Map<string, CatalogState>();
+const SOURCE = 'request';
 
-function toStringList(value: unknown): CatalogEntry[] {
-  if (!Array.isArray(value)) return [];
+function normalize(value: unknown): CatalogState {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return { generation: 0, entries: [] };
+  const record = value as Record<string, unknown>;
+  if (record.source !== SOURCE) return { generation: 0, entries: [] }; // 旧格式/来源不明：不采信
+
   const entries: CatalogEntry[] = [];
-  for (const item of value) {
+  const rawTools = Array.isArray(record.tools) ? record.tools : [];
+  for (const item of rawTools) {
     if (!item || typeof item !== 'object') continue;
-    const record = item as Record<string, unknown>;
-    const name = typeof record.name === 'string' ? record.name : '';
-    if (!name) continue;
-    if (entries.some((entry) => entry.name === name)) continue;
-    entries.push({
-      name,
-      description: typeof record.description === 'string' ? record.description : '',
-      firstSeenAt: typeof record.firstSeenAt === 'string' ? record.firstSeenAt : new Date(0).toISOString(),
-    });
+    const tool = item as Record<string, unknown>;
+    const name = typeof tool.name === 'string' ? tool.name : '';
+    if (!name || entries.some((entry) => entry.name === name)) continue;
+    entries.push({ name, description: typeof tool.description === 'string' ? tool.description : '' });
   }
-  return entries;
+
+  const generation = typeof record.generation === 'number' ? record.generation : entries.length;
+  return { generation, entries };
 }
 
-/** 读全局工具目录；文件缺失或损坏按空处理。 */
-export async function readToolCatalog(): Promise<CatalogEntry[]> {
+/** 读本会话目录：内存优先；内存为空才读一次盘。 */
+async function load(sessionId: string): Promise<CatalogState> {
+  const cached = cache.get(sessionId);
+  if (cached) return cached;
   try {
-    const parsed = JSON.parse(await readFile(toolCatalogFile(), 'utf8')) as unknown;
-    return toStringList(parsed);
+    const parsed = JSON.parse(await readFile(sessionToolsFile(sessionId), 'utf8')) as unknown;
+    const state = normalize(parsed);
+    cache.set(sessionId, state);
+    return state;
   } catch {
-    return [];
+    const empty: CatalogState = { generation: 0, entries: [] };
+    cache.set(sessionId, empty);
+    return empty;
   }
+}
+
+/** 当前目录条目（含描述）。 */
+export async function readToolCatalog(sessionId: string): Promise<CatalogEntry[]> {
+  if (!sessionId) return [];
+  return (await load(sessionId)).entries;
+}
+
+/** 当前代数：目录出现新工具就会 +1。 */
+export async function toolCatalogGeneration(sessionId: string): Promise<number> {
+  if (!sessionId) return 0;
+  return (await load(sessionId)).generation;
 }
 
 /**
- * 把当前工具列表并入全局目录（只追加新名字），返回合并后的目录。
- * 没有任何新增时不写盘。
+ * 把本次请求的工具并入目录（只追加新名字）。返回合并后的条目与代数。
+ * 没有新增时不写盘、代数不变。
  */
 export async function mergeToolCatalog(
+  sessionId: string,
   current: readonly ToolCatalogEntry[],
-  now: () => number = Date.now,
-): Promise<CatalogEntry[]> {
-  const existing = await readToolCatalog();
-  const known = new Set(existing.map((entry) => entry.name));
+): Promise<CatalogState> {
+  if (!sessionId) return { generation: 0, entries: [] };
+  const state = await load(sessionId);
+  const known = new Set(state.entries.map((entry) => entry.name));
   const added: CatalogEntry[] = [];
 
   for (const tool of current) {
     if (!tool.name || known.has(tool.name)) continue;
     known.add(tool.name);
-    added.push({
-      name: tool.name,
-      description: tool.description ?? '',
-      firstSeenAt: new Date(now()).toISOString(),
-    });
+    added.push({ name: tool.name, description: tool.description ?? '' });
   }
 
-  if (added.length === 0) return existing;
+  if (added.length === 0) return state;
 
-  const merged = [...existing, ...added];
-  await mkdir(configDir(), { recursive: true });
-  const target = toolCatalogFile();
+  const next: CatalogState = {
+    generation: state.generation + 1,
+    entries: [...state.entries, ...added],
+  };
+  cache.set(sessionId, next);
+
+  await mkdir(sessionDir(sessionId), { recursive: true });
+  const target = sessionToolsFile(sessionId);
   const temp = `${target}.${process.pid}.tmp`;
-  await writeFile(temp, `${JSON.stringify(merged, null, 2)}\n`, 'utf8');
+  await writeFile(
+    temp,
+    `${JSON.stringify({ source: SOURCE, generation: next.generation, tools: next.entries }, null, 2)}\n`,
+    'utf8',
+  );
   await rename(temp, target);
-  return merged;
+  return next;
 }

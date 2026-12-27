@@ -31,7 +31,6 @@ export interface Reviewer {
   /** 所属审查组；缺省表示未分组，独立生效。 */
   groupId?: string;
   enabled: boolean;
-  createdAt: string;
 }
 
 /** 审查组：一组审查员，可整体启停。 */
@@ -39,7 +38,6 @@ export interface Group {
   id: string;
   name: string;
   enabled: boolean;
-  createdAt: string;
 }
 
 /** 新建审查组时的输入。 */
@@ -231,7 +229,6 @@ export function normalizeGroup(raw: unknown): Group | undefined {
     id,
     name,
     enabled: record.enabled === true,
-    createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
   };
 }
 
@@ -358,6 +355,5 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     ...(asString(record.groupId) ? { groupId: asString(record.groupId) } : {}),
     // 默认不启用：缺这个字段一律按停用处理。
     enabled: record.enabled === true,
-    createdAt: typeof record.createdAt === 'string' ? record.createdAt : new Date(0).toISOString(),
   };
 }
