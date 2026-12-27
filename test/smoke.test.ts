@@ -14,9 +14,11 @@ import { fileURLToPath } from 'node:url';
 import { apply, name } from '../src/index.ts';
 import {
   activeReviewers,
+  applyGroupMembership,
   describeTools,
   describeTargets,
   isReviewerActive,
+  isSelectedInSession,
   matchName,
   matchTargets,
   matchTools,
@@ -250,8 +252,106 @@ test('审查组：activeReviewers 过滤掉停用组的成员', () => {
   assert.equal(activeReviewers([reviewer], call, rootIdentity, [{ ...group, enabled: true }]).length, 1);
 });
 
-test('审查组输入校验与归一化：组名必填、默认不启用', () => {
-  assert.equal(parseGroupInput({ name: '' }).ok, false);
+test('组拉人：选中的移入本组，取消的移出，别的组不受影响', () => {
+  const make = (id: string, groupId?: string): Reviewer => ({
+    id,
+    name: id,
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [] },
+    targets: [],
+    ...(groupId ? { groupId } : {}),
+    enabled: true,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  });
+
+  const before = [make('a'), make('b', 'g1'), make('c', 'g2')];
+  const result = applyGroupMembership(before, 'g1', ['a']);
+
+  assert.equal(result.changed, true);
+  assert.equal(result.reviewers[0]?.groupId, 'g1', 'a 被拉进 g1');
+  assert.equal('groupId' in (result.reviewers[1] ?? {}), false, 'b 被移出 g1');
+  assert.equal(result.reviewers[2]?.groupId, 'g2', 'c 仍属 g2');
+
+  // 再按同样选择跑一次：没有变化
+  const steady = applyGroupMembership(result.reviewers, 'g1', ['a']);
+  assert.equal(steady.changed, false);
+});
+
+test('会话级选择：审查组与审查员可混选，未设置的会话全部生效', () => {
+  const make = (id: string, groupId?: string): Reviewer => ({
+    id,
+    name: id,
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    targets: [],
+    ...(groupId ? { groupId } : {}),
+    enabled: true,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  });
+
+  const inGroup1 = make('r1', 'g1');
+  const inGroup2 = make('r2', 'g2');
+  const standalone = make('r3');
+
+  // 没设置 → 全部选中
+  assert.equal(isSelectedInSession(inGroup1, undefined), true);
+  assert.equal(isSelectedInSession(standalone, undefined), true);
+
+  // 选「组 1 + 审查员 3」：组 1 的成员与 r3 生效，组 2 的不生效
+  const selection = { groupIds: ['g1'], reviewerIds: ['r3'], excludedReviewerIds: [] };
+  assert.equal(isSelectedInSession(inGroup1, selection), true);
+  assert.equal(isSelectedInSession(inGroup2, selection), false);
+  assert.equal(isSelectedInSession(standalone, selection), true);
+
+  // 组仍启用，但组内某个成员被单独关掉
+  const withExclusion = { groupIds: ['g1'], reviewerIds: [], excludedReviewerIds: ['r1'] };
+  assert.equal(isSelectedInSession(inGroup1, withExclusion), false, '被排除的成员不生效');
+
+  // 闸门层面同样生效
+  const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
+  const matched = activeReviewers([inGroup1, inGroup2, standalone], { name: 'pwsh' }, rootIdentity, [], selection);
+  assert.deepEqual(matched.map((entry) => entry.reviewer.id), ['r1', 'r3']);
+});
+
+test('排除优先于单个选中：同时出现时按排除处理', () => {
+  const reviewer: Reviewer = {
+    id: 'r1',
+    name: 'r1',
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [] },
+    targets: [],
+    groupId: 'g1',
+    enabled: true,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  };
+  assert.equal(
+    isSelectedInSession(reviewer, { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: ['r1'] }),
+    false,
+  );
+});
+
+test('会话选择优先于全局开关：全局停用的审查员在会话里勾上就生效', () => {
+  const reviewer: Reviewer = {
+    id: 'r1',
+    name: 'r1',
+    purpose: 'p',
+    criteria: 'c',
+    trigger: { tools: [{ kind: 'name', pattern: 'pwsh' }] },
+    targets: [],
+    enabled: false,
+    createdAt: '2026-12-26T00:00:00.000Z',
+  };
+  const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
+  const selection = { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: [] };
+
+  assert.equal(activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, [], selection).length, 1);
+  assert.equal(activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, []).length, 0, '无会话设置时仍按全局停用');
+});
+
+test('审查组输入校验与归一化：组名必填、默认不启用', () => {  assert.equal(parseGroupInput({ name: '' }).ok, false);
   assert.equal(parseGroupInput('nope').ok, false);
 
   const ok = parseGroupInput({ name: ' 组A ' });

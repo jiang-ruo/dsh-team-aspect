@@ -1,18 +1,19 @@
-// 审查员与审查组的持久化。
+// 审查员、审查组与会话级选择的持久化。
 //
-// 全局生效（跨会话共享），落在 `~/.dsh/dsh-team-aspect/`：
-//   reviewers.json  审查员列表
-//   groups.json     审查组列表
+// 落在 `~/.dsh/dsh-team-aspect/`：
+//   reviewers.json          审查员列表（全局）
+//   groups.json             审查组列表（全局）
+//   session-selections.json 会话级选择（哪个会话启用哪些组/审查员）
 // 写入串行化并采用「写临时文件 + 改名」，避免并发保存互相覆盖或留下半个文件。
-// 读失败（文件不存在 / JSON 损坏）一律当作空列表，绝不让闸门因此崩掉。
+// 读失败（文件不存在 / JSON 损坏）一律当作空，绝不让闸门因此崩掉。
 
 import { mkdir, readFile, rename, writeFile } from 'node:fs/promises';
 import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { normalizeGroup, normalizeReviewer } from './model.ts';
-import type { Group, GroupInput, Reviewer, ReviewerInput } from './model.ts';
+import { applyGroupMembership, normalizeGroup, normalizeReviewer } from './model.ts';
+import type { Group, GroupInput, Reviewer, ReviewerInput, SessionSelection } from './model.ts';
 
 /** 配置目录。 */
 export function configDir(): string {
@@ -27,6 +28,11 @@ export function reviewersFile(): string {
 /** 审查组配置文件路径。 */
 export function groupsFile(): string {
   return path.join(configDir(), 'groups.json');
+}
+
+/** 会话级选择文件路径。 */
+export function selectionsFile(): string {
+  return path.join(configDir(), 'session-selections.json');
 }
 
 /** 读全部审查员；任何异常都退化为空列表。 */
@@ -120,21 +126,40 @@ export async function listGroups(): Promise<Group[]> {
   }
 }
 
-/** 新建或更新一个审查组（按 id 区分；组名不唯一约束）。 */
-export function upsertGroup(input: GroupInput, id?: string): Promise<Group[]> {
+/** 组保存后的完整状态。 */
+export interface GroupSaveResult {
+  groups: Group[];
+  reviewers: Reviewer[];
+}
+
+/**
+ * 新建或更新一个审查组，并按「组拉人」语义同步成员归属。
+ * 成员关系仍存在审查员的 `groupId` 上（不引入第二份成员表），
+ * 由 applyGroupMembership 计算增减。
+ */
+export function saveGroup(
+  input: GroupInput,
+  options: { id?: string; reviewerIds: readonly string[] },
+): Promise<GroupSaveResult> {
   return serialized(async () => {
-    const current = await listGroups();
-    const index = id ? current.findIndex((group) => group.id === id) : -1;
+    const groups = await listGroups();
+    const index = options.id ? groups.findIndex((group) => group.id === options.id) : -1;
 
-    if (index >= 0 && current[index]) {
-      const previous = current[index] as Group;
-      current[index] = { ...previous, ...input };
+    let group: Group;
+    if (index >= 0 && groups[index]) {
+      const previous = groups[index] as Group;
+      group = { ...previous, ...input };
+      groups[index] = group;
     } else {
-      current.push({ id: randomUUID(), ...input, createdAt: new Date().toISOString() });
+      group = { id: randomUUID(), ...input, createdAt: new Date().toISOString() };
+      groups.push(group);
     }
+    await persistJson(groupsFile(), groups);
 
-    await persistJson(groupsFile(), current);
-    return current;
+    const membership = applyGroupMembership(await listReviewers(), group.id, options.reviewerIds);
+    if (membership.changed) await persist(membership.reviewers);
+
+    return { groups, reviewers: membership.reviewers };
   });
 }
 
@@ -165,5 +190,81 @@ export function setGroupEnabled(id: string, enabled: boolean): Promise<Group[]> 
     const next = current.map((group) => (group.id === id ? { ...group, enabled } : group));
     await persistJson(groupsFile(), next);
     return next;
+  });
+}
+
+// --------------------------------------------------------------- 会话级选择 ---
+
+/** 把任意输入收拾成去重后的字符串数组。 */
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    if (typeof item === 'string' && item.length > 0 && !out.includes(item)) out.push(item);
+  }
+  return out;
+}
+
+/** 读某个会话的选择；没有记录返回 undefined（= 沿用全局启用状态）。 */
+export async function readSessionSelection(sessionId: string): Promise<SessionSelection | undefined> {
+  if (!sessionId) return undefined;
+  try {
+    const parsed = JSON.parse(await readFile(selectionsFile(), 'utf8')) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const entry = (parsed as Record<string, unknown>)[sessionId];
+    if (!entry || typeof entry !== 'object') return undefined;
+    const record = entry as Record<string, unknown>;
+    return {
+      groupIds: stringList(record.groupIds),
+      reviewerIds: stringList(record.reviewerIds),
+      excludedReviewerIds: stringList(record.excludedReviewerIds),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
+/** 保存某个会话的选择（按会话 id 覆盖）。 */
+export function saveSessionSelection(
+  sessionId: string,
+  selection: SessionSelection,
+): Promise<SessionSelection> {
+  const normalized: SessionSelection = {
+    groupIds: stringList(selection.groupIds),
+    reviewerIds: stringList(selection.reviewerIds),
+    excludedReviewerIds: stringList(selection.excludedReviewerIds),
+  };
+
+  return serialized(async () => {
+    let map: Record<string, unknown> = {};
+    try {
+      const parsed = JSON.parse(await readFile(selectionsFile(), 'utf8')) as unknown;
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        map = parsed as Record<string, unknown>;
+      }
+    } catch {
+      // 首次保存：文件还不存在
+    }
+
+    map[sessionId] = { ...normalized, updatedAt: new Date().toISOString() };
+    await persistJson(selectionsFile(), map);
+    return normalized;
+  });
+}
+
+/** 清掉某个会话的选择，回到「沿用全局启用状态」。 */
+export function clearSessionSelection(sessionId: string): Promise<void> {
+  return serialized(async () => {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(await readFile(selectionsFile(), 'utf8'));
+    } catch {
+      return; // 没有文件 = 本来就没有选择
+    }
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return;
+    const map = parsed as Record<string, unknown>;
+    if (!(sessionId in map)) return;
+    delete map[sessionId];
+    await persistJson(selectionsFile(), map);
   });
 }

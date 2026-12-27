@@ -55,12 +55,14 @@ function GroupRow({
   count,
   busy,
   onToggle,
+  onEdit,
   onDelete,
 }: {
   group: Group;
   count: number;
   busy: boolean;
   onToggle: () => void;
+  onEdit: () => void;
   onDelete: () => void;
 }) {
   return (
@@ -75,6 +77,9 @@ function GroupRow({
         onChange={onToggle}
         title="全局启用：关闭后组内审查员整体不生效"
       />
+      <button className="dta-btn" type="button" disabled={busy} onClick={onEdit}>
+        编辑
+      </button>
       <button className="dta-btn dta-btn-danger" type="button" disabled={busy} onClick={onDelete}>
         删除
       </button>
@@ -175,8 +180,8 @@ export function ManagementPage() {
   const [formError, setFormError] = useState('');
   /** 删除必须二次确认。 */
   const [pendingDelete, setPendingDelete] = useState<PendingDelete | null>(null);
-  /** 新建审查组的名称输入；null 表示未打开。 */
-  const [groupName, setGroupName] = useState<string | null>(null);
+  /** 审查组弹窗：id 为空表示新建；memberIds 是该组应包含的审查员。 */
+  const [groupDraft, setGroupDraft] = useState<{ id?: string; name: string; memberIds: string[] } | null>(null);
   const [groupError, setGroupError] = useState('');
 
   const refresh = useCallback(async () => {
@@ -270,26 +275,50 @@ export function ManagementPage() {
     }
   };
 
-  const createGroup = async () => {
-    const name = (groupName ?? '').trim();
+  /** 保存审查组：新建与编辑共用，成员按「组拉人」语义同步。 */
+  const submitGroup = async () => {
+    const current = groupDraft;
+    if (!current) return;
+
+    const name = current.name.trim();
     if (!name) {
       setGroupError('组名不能为空');
       return;
     }
-    if (groups.some((group) => group.name === name)) {
+    if (groups.some((group) => group.name === name && group.id !== current.id)) {
       setGroupError('已有同名的组');
       return;
     }
+
+    const existing = current.id ? groups.find((group) => group.id === current.id) : undefined;
     setBusy(true);
     try {
-      apply(await request('POST', { action: 'save-group', group: { name, enabled: false } }));
-      setGroupName(null);
+      apply(
+        await request('POST', {
+          action: 'save-group',
+          ...(current.id ? { id: current.id } : {}),
+          group: { name, enabled: existing?.enabled ?? false },
+          reviewerIds: current.memberIds,
+        }),
+      );
+      setGroupDraft(null);
       setGroupError('');
     } catch (cause) {
       setGroupError(String(cause instanceof Error ? cause.message : cause));
     } finally {
       setBusy(false);
     }
+  };
+
+  /** 组弹窗里勾选/取消某个审查员。 */
+  const toggleMember = (reviewerId: string) => {
+    setGroupDraft((current) => {
+      if (!current) return current;
+      const memberIds = current.memberIds.includes(reviewerId)
+        ? current.memberIds.filter((id) => id !== reviewerId)
+        : [...current.memberIds, reviewerId];
+      return { ...current, memberIds };
+    });
   };
 
   const toDraft = (reviewer: Reviewer): Draft => ({
@@ -353,7 +382,7 @@ export function ManagementPage() {
             meta={`${groups.length} 组`}
             actionLabel="＋ 新建审查组"
             onAction={() => {
-              setGroupName('');
+              setGroupDraft({ name: '', memberIds: [] });
               setGroupError('');
             }}
           >
@@ -369,6 +398,16 @@ export function ManagementPage() {
                   count={reviewers.filter((reviewer) => reviewer.groupId === group.id).length}
                   busy={busy}
                   onToggle={() => void toggleGroup(group)}
+                  onEdit={() => {
+                    setGroupDraft({
+                      id: group.id,
+                      name: group.name,
+                      memberIds: reviewers
+                        .filter((reviewer) => reviewer.groupId === group.id)
+                        .map((reviewer) => reviewer.id),
+                    });
+                    setGroupError('');
+                  }}
                   onDelete={() => setPendingDelete({ kind: 'group', id: group.id, name: group.name })}
                 />
               ))
@@ -394,32 +433,63 @@ export function ManagementPage() {
         />
       ) : null}
 
-      {groupName !== null ? (
-        <div className="dta-overlay" onClick={() => setGroupName(null)}>
+      {groupDraft ? (
+        <div className="dta-overlay" onClick={() => setGroupDraft(null)}>
           <div
             className="dta-modal"
-            style={{ width: 'min(420px, 100%)' }}
+            style={{ width: 'min(480px, 100%)' }}
             onClick={(event: { stopPropagation: () => void }) => event.stopPropagation()}
           >
             <div className="dta-modal-head">
-              <span className="dta-modal-title">新建审查组</span>
+              <span className="dta-modal-title">{groupDraft.id ? '编辑审查组' : '新建审查组'}</span>
             </div>
             <div className="dta-modal-body">
               <input
                 className="dta-input"
                 placeholder="组名，例如：写文件前必审"
-                value={groupName}
+                value={groupDraft.name}
                 autoFocus
-                onChange={(event: { target: { value: string } }) => setGroupName(event.target.value)}
+                onChange={(event: { target: { value: string } }) =>
+                  setGroupDraft((current) => (current ? { ...current, name: event.target.value } : current))
+                }
               />
+
+              <div className="dta-hint">
+                组内审查员（已选 {groupDraft.memberIds.length} 位）。
+                勾选会把审查员移入本组，取消勾选会把它移出本组。
+              </div>
+              <div className="dta-check-list">
+                {reviewers.length === 0 ? (
+                  <div className="dta-empty">还没有审查员，先去左边添加</div>
+                ) : (
+                  reviewers.map((reviewer) => {
+                    const other = reviewer.groupId && reviewer.groupId !== groupDraft.id
+                      ? groups.find((group) => group.id === reviewer.groupId)?.name
+                      : undefined;
+                    return (
+                      <label className="dta-check-item" key={reviewer.id}>
+                        <input
+                          type="checkbox"
+                          checked={groupDraft.memberIds.includes(reviewer.id)}
+                          onChange={() => toggleMember(reviewer.id)}
+                        />
+                        <span className="dta-check-name">{reviewer.name}</span>
+                        {other ? <span className="dta-section-meta">现属：{other}</span> : null}
+                      </label>
+                    );
+                  })
+                )}
+              </div>
+
+              {!groupDraft.id ? <p className="dta-hint">新建的组默认不启用；开启后组内审查员才生效。</p> : null}
               {groupError ? <span className="dta-error">{groupError}</span> : null}
             </div>
             <div className="dta-modal-foot">
-              <button className="dta-btn" type="button" onClick={() => setGroupName(null)}>
+              <button className="dta-btn" type="button" onClick={() => setGroupDraft(null)}>
                 取消
               </button>
-              <button className="dta-primary" type="button" disabled={busy} onClick={() => void createGroup()}>
-                创建
+              <button className="dta-primary" type="button" disabled={busy} onClick={() => void submitGroup()}>
+                保存
               </button>
             </div>
           </div>

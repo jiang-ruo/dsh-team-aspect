@@ -6,13 +6,16 @@
 import { parseGroupInput, parseReviewerInput } from '../reviewers/model.ts';
 import type { Group, Reviewer } from '../reviewers/model.ts';
 import {
+  clearSessionSelection,
   deleteGroup,
   deleteReviewer,
   listGroups,
   listReviewers,
+  readSessionSelection,
+  saveSessionSelection,
   setGroupEnabled,
   setReviewerEnabled,
-  upsertGroup,
+  saveGroup,
   upsertReviewer,
 } from '../reviewers/store.ts';
 
@@ -24,6 +27,8 @@ const MAX_BODY_BYTES = 64 * 1024;
 
 interface RequestLike {
   method?: string;
+  /** 完整请求地址，用来读 `?session=` 这类查询参数。 */
+  url?: string;
   on(event: 'data', listener: (chunk: { toString(): string }) => void): void;
   on(event: 'end', listener: () => void): void;
   on(event: 'error', listener: (error: unknown) => void): void;
@@ -50,6 +55,15 @@ function send(res: ResponseLike, status: number, payload: unknown): void {
     'cache-control': 'no-store',
   });
   res.end(JSON.stringify(payload));
+}
+
+/** 从请求地址里取 `session` 查询参数。 */
+function sessionOf(url: string | undefined): string {
+  if (!url) return '';
+  const index = url.indexOf('?');
+  if (index < 0) return '';
+  const params = new URLSearchParams(url.slice(index + 1));
+  return params.get('session') ?? '';
 }
 
 /** 统一回全量状态：任何一次写操作后 UI 都能直接刷新两份列表。 */
@@ -118,7 +132,12 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
       const method = (req.method ?? 'GET').toUpperCase();
 
       if (method === 'GET') {
-        send(res, 200, { reviewers: await listReviewers(), groups: await listGroups() });
+        const sessionId = sessionOf(req.url);
+        send(res, 200, {
+          reviewers: await listReviewers(),
+          groups: await listGroups(),
+          ...(sessionId ? { selection: (await readSessionSelection(sessionId)) ?? null } : {}),
+        });
         return;
       }
 
@@ -174,7 +193,11 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           return;
         }
         const id = typeof record.id === 'string' ? record.id : undefined;
-        await sendState(res, { groups: await upsertGroup(parsed.value, id) });
+        const reviewerIds = Array.isArray(record.reviewerIds)
+          ? record.reviewerIds.filter((value): value is string => typeof value === 'string')
+          : [];
+        const saved = await saveGroup(parsed.value, { ...(id ? { id } : {}), reviewerIds });
+        await sendState(res, saved);
         return;
       }
 
@@ -195,6 +218,36 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           return;
         }
         await sendState(res, { groups: await setGroupEnabled(record.id, record.enabled) });
+        return;
+      }
+
+      if (action === 'save-session') {
+        const sessionId = typeof record.sessionId === 'string' ? record.sessionId : '';
+        if (!sessionId) {
+          send(res, 400, { error: '缺少 sessionId' });
+          return;
+        }
+        const selection = await saveSessionSelection(sessionId, {
+          groupIds: Array.isArray(record.groupIds) ? record.groupIds.filter((v): v is string => typeof v === 'string') : [],
+          reviewerIds: Array.isArray(record.reviewerIds)
+            ? record.reviewerIds.filter((v): v is string => typeof v === 'string')
+            : [],
+          excludedReviewerIds: Array.isArray(record.excludedReviewerIds)
+            ? record.excludedReviewerIds.filter((v): v is string => typeof v === 'string')
+            : [],
+        });
+        send(res, 200, { selection });
+        return;
+      }
+
+      if (action === 'clear-session') {
+        const sessionId = typeof record.sessionId === 'string' ? record.sessionId : '';
+        if (!sessionId) {
+          send(res, 400, { error: '缺少 sessionId' });
+          return;
+        }
+        await clearSessionSelection(sessionId);
+        send(res, 200, { selection: null });
         return;
       }
 

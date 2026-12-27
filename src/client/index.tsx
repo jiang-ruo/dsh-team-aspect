@@ -9,8 +9,9 @@
 // React 来路：只有 ModuleLoader 传给 factory 的 `require`，不能写 import。
 
 import { PANEL_ID } from './constants.ts';
+import { SessionReviewerChip } from './composer.tsx';
 import { ManagementPage, SidebarIcon } from './page.tsx';
-import { installReact } from './runtime.ts';
+import { installPortal, installReact } from './runtime.ts';
 import { STYLES } from './styles.ts';
 import type { ClientContext } from './types.ts';
 
@@ -18,6 +19,17 @@ window.__ModuleLoader__.load({
   id: PANEL_ID,
   factory(require) {
     installReact(require('react') as typeof import('react'));
+    // 浮层要挂到 body，否则带 transform 的祖先会让 fixed 定位跟按钮错位。
+    try {
+      const reactDom = require('react-dom') as { createPortal?: unknown };
+      installPortal(
+        typeof reactDom.createPortal === 'function'
+          ? (reactDom.createPortal as never)
+          : undefined,
+      );
+    } catch {
+      installPortal(undefined);
+    }
 
     return {
       inject: ['slots'],
@@ -40,6 +52,18 @@ window.__ModuleLoader__.load({
             offPage?.();
           };
         }, 'dsh-team-aspect: sidebar page');
+
+        // 输入区控件：排在权限/计划 chip 组右侧（input.left 的第一个）。
+        ctx.effect(() => {
+          let off: (() => void) | undefined;
+          ctx.slots.inject('conversation.input.left', () => {
+            off = ctx.slots.register(
+              { name: 'conversation.input.left', id: `${PANEL_ID}:session-review`, order: -10 },
+              SessionReviewerChip,
+            );
+          });
+          return () => off?.();
+        }, 'dsh-team-aspect: composer chip');
       },
     };
   },

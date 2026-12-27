@@ -35,6 +35,14 @@ export interface Group {
   createdAt: string;
 }
 
+/** 会话级选择：本会话启用哪些审查组 / 审查员（可混选）。 */
+export interface SessionSelection {
+  groupIds: string[];
+  reviewerIds: string[];
+  /** 已被启用组覆盖、但本会话单独关掉的审查员。 */
+  excludedReviewerIds: string[];
+}
+
 /** 「添加审查员」表单的草稿。 */
 export interface Draft {
   name: string;
@@ -71,6 +79,8 @@ export const TARGET_CHOICES: { value: TargetKind; label: string }[] = [
 /** 客户端用到的 slots 能力（只声明用到的部分）。 */
 export interface SlotsService {
   register(seat: Record<string, unknown>, component: unknown): (() => void) | undefined;
+  /** 等某个 slot 被宿主声明后再注册；宿主没有该 slot 时不会报错。 */
+  inject(name: string, callback: () => void): void;
 }
 
 /** 客户端插件上下文（只声明用到的部分）。 */

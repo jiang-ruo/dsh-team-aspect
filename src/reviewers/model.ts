@@ -57,6 +57,65 @@ export interface GroupInput {
 }
 
 /**
+ * 按「组拉人」的语义重排成员关系：
+ * - 选中的审查员归属该组（原来在别的组会被移过来）；
+ * - 原来属于该组但这次没选中的，移出该组；
+ * - 其它审查员原样保留。
+ * 返回新数组与是否发生变化，写盘交给调用方。
+ */
+export function applyGroupMembership(
+  reviewers: readonly Reviewer[],
+  groupId: string,
+  reviewerIds: readonly string[],
+): { reviewers: Reviewer[]; changed: boolean } {
+  const wanted = new Set(reviewerIds);
+  let changed = false;
+
+  const next = reviewers.map((reviewer) => {
+    const shouldJoin = wanted.has(reviewer.id);
+    const belongsHere = reviewer.groupId === groupId;
+
+    if (shouldJoin && !belongsHere) {
+      changed = true;
+      return { ...reviewer, groupId };
+    }
+    if (!shouldJoin && belongsHere) {
+      changed = true;
+      const { groupId: _dropped, ...rest } = reviewer;
+      return rest as Reviewer;
+    }
+    return reviewer;
+  });
+
+  return { reviewers: next, changed };
+}
+
+/**
+ * 会话级选择：本会话要启用哪些审查组 / 哪些审查员。
+ * 两者可以混选（例如「组 1 + 不在组 1 的审查员 2」）；
+ * `excludedReviewerIds` 记录「组已启用、但其中这些成员被单独关掉」。
+ * 空对象（undefined）表示该会话没有单独设置，按全局启用状态全部生效。
+ */
+export interface SessionSelection {
+  groupIds: string[];
+  reviewerIds: string[];
+  /** 已被启用组覆盖、但本会话单独排除的审查员。 */
+  excludedReviewerIds: string[];
+}
+
+/**
+ * 审查员是否被本会话选中：
+ * 单个排除优先 → 单个选中 → 所属组选中；没有会话设置时视为全部选中。
+ */
+export function isSelectedInSession(reviewer: Reviewer, selection: SessionSelection | undefined): boolean {
+  if (!selection) return true;
+  if ((selection.excludedReviewerIds ?? []).includes(reviewer.id)) return false;
+  if (selection.reviewerIds.includes(reviewer.id)) return true;
+  if (reviewer.groupId && selection.groupIds.includes(reviewer.groupId)) return true;
+  return false;
+}
+
+/**
  * 审查员最终是否生效：自身启用，且所属组（若有）也启用。
  * 组已被删除时按未分组处理，避免审查员被静默「冻结」。
  */
@@ -253,16 +312,29 @@ export interface ReviewerMatch {
 }
 
 /** 从配置里挑出这次调用命中的、已启用的审查员。 */
+/**
+ * 从配置里挑出这次调用命中的、已启用的审查员。
+ *
+ * 生效范围分两档：
+ * - 会话没有单独设置（selection 为 undefined）：按全局启用状态（审查员 + 所属组）。
+ * - 会话有设置：以会话选择为准——会话勾选就是本会话的最终决定，
+ *   全局开关只作为默认值（新建的审查员默认不启用，避免突然生效）。
+ */
 export function activeReviewers(
   reviewers: readonly Reviewer[],
   call: { name: string; arguments?: unknown },
   identity: AgentIdentity,
   groups: readonly Group[] = [],
+  selection?: SessionSelection,
 ): ReviewerMatch[] {
   const matches: ReviewerMatch[] = [];
 
   for (const reviewer of reviewers) {
-    if (!isReviewerActive(reviewer, groups)) continue;
+    if (selection) {
+      if (!isSelectedInSession(reviewer, selection)) continue;
+    } else if (!isReviewerActive(reviewer, groups)) {
+      continue;
+    }
     if (!matchTools(reviewer.trigger.tools, call.name)) continue;
 
     const target = matchTargets(reviewer.targets, identity);
