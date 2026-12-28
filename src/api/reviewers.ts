@@ -5,7 +5,7 @@
 
 import { bumpEpoch } from '../state-epoch.ts';
 import { parseGroupInput, parseReviewerInput } from '../reviewers/model.ts';
-import type { Group, Reviewer } from '../reviewers/model.ts';
+import type { Group, Reviewer, SessionSelection } from '../reviewers/model.ts';
 import {
   clearSessionSelection,
   deleteGroup,
@@ -233,8 +233,9 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
           reviewerIds: Array.isArray(record.reviewerIds)
             ? record.reviewerIds.filter((v): v is string => typeof v === 'string')
             : [],
-          excludedReviewerIds: Array.isArray(record.excludedReviewerIds)
-            ? record.excludedReviewerIds.filter((v): v is string => typeof v === 'string')
+          // 组内排除是成对数据，交给 store 的归一化去重/丢弃残项。
+          excludedInGroup: Array.isArray(record.excludedInGroup)
+            ? (record.excludedInGroup as SessionSelection['excludedInGroup'])
             : [],
         });
         send(res, 200, { selection });

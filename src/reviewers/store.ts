@@ -18,7 +18,7 @@ import { randomUUID } from 'node:crypto';
 import os from 'node:os';
 import path from 'node:path';
 
-import { applyGroupMembership, normalizeGroup, normalizeReviewer } from './model.ts';
+import { normalizeGroup, normalizeReviewer, withMembers } from './model.ts';
 import type { Group, GroupInput, Reviewer, ReviewerInput, SessionSelection } from './model.ts';
 
 /** 配置根目录。 */
@@ -89,6 +89,22 @@ function stringList(value: unknown): string[] {
   return out;
 }
 
+/** 归一化「组内排除」：成对存在才算，去重。 */
+function exclusionList(value: unknown): { groupId: string; reviewerId: string }[] {
+  if (!Array.isArray(value)) return [];
+  const out: { groupId: string; reviewerId: string }[] = [];
+  for (const item of value) {
+    if (!item || typeof item !== 'object') continue;
+    const record = item as Record<string, unknown>;
+    const groupId = typeof record.groupId === 'string' ? record.groupId : '';
+    const reviewerId = typeof record.reviewerId === 'string' ? record.reviewerId : '';
+    if (!groupId || !reviewerId) continue;
+    if (out.some((entry) => entry.groupId === groupId && entry.reviewerId === reviewerId)) continue;
+    out.push({ groupId, reviewerId });
+  }
+  return out;
+}
+
 // ------------------------------------------------------------- 内存镜像 ---
 
 let reviewersCache: Reviewer[] | undefined;
@@ -150,7 +166,16 @@ export function upsertReviewer(input: ReviewerInput, id?: string): Promise<Revie
 export function deleteReviewer(id: string): Promise<Reviewer[]> {
   return serialized('global', async () => {
     await ensureGlobal();
-    return persistReviewers((reviewersCache ?? []).filter((reviewer) => reviewer.id !== id));
+    const next = (reviewersCache ?? []).filter((reviewer) => reviewer.id !== id);
+    // 成员记在组上：删审查员时把它从各组成员里摘掉。
+    const groups = (groupsCache ?? []).map((group) =>
+      group.members.includes(id)
+        ? { ...group, members: group.members.filter((memberId) => memberId !== id) }
+        : group,
+    );
+    groupsCache = groups;
+    void serialized('global', () => persistJson(groupsFile(), groups));
+    return persistReviewers(next);
   });
 }
 
@@ -185,38 +210,30 @@ export function saveGroup(
     const groups = [...(groupsCache ?? [])];
     const index = options.id ? groups.findIndex((group) => group.id === options.id) : -1;
 
-    let group: Group;
-    if (index >= 0 && groups[index]) {
-      group = { ...(groups[index] as Group), ...input };
-      groups[index] = group;
-    } else {
-      group = { id: randomUUID(), ...input };
-      groups.push(group);
-    }
+    const base: Group =
+      index >= 0 && groups[index]
+        ? { ...(groups[index] as Group), ...input }
+        : { id: randomUUID(), ...input, members: [] };
+    // 成员记在组上：这次勾选的名单就是这个组的成员名单。
+    const group = withMembers(base, options.reviewerIds);
+
+    if (index >= 0) groups[index] = group;
+    else groups.push(group);
 
     groupsCache = groups;
     await persistJson(groupsFile(), groups);
 
-    const membership = applyGroupMembership(reviewersCache ?? [], group.id, options.reviewerIds);
-    if (membership.changed) persistReviewers(membership.reviewers);
-
-    return { groups, reviewers: membership.reviewers };
+    return { groups, reviewers: reviewersCache ?? [] };
   });
 }
 
 export function deleteGroup(id: string): Promise<Group[]> {
   return serialized('global', async () => {
     await ensureGlobal();
+    // 成员记录在组本身里，组一删成员关系自然消失，不用动审查员。
     const groups = (groupsCache ?? []).filter((group) => group.id !== id);
-    const ungrouped = (reviewersCache ?? []).map((reviewer) => {
-      if (reviewer.groupId !== id) return reviewer;
-      const { groupId: _dropped, ...rest } = reviewer;
-      return rest as Reviewer;
-    });
-
     groupsCache = groups;
     await persistJson(groupsFile(), groups);
-    persistReviewers(ungrouped);
     return groups;
   });
 }
@@ -244,7 +261,7 @@ export async function readSessionSelection(sessionId: string): Promise<SessionSe
       selectionCache.set(sessionId, {
         groupIds: stringList(record.groupIds),
         reviewerIds: stringList(record.reviewerIds),
-        excludedReviewerIds: stringList(record.excludedReviewerIds),
+        excludedInGroup: exclusionList(record.excludedInGroup),
       });
     }
   }
@@ -258,7 +275,7 @@ export function saveSessionSelection(
   const normalized: SessionSelection = {
     groupIds: stringList(selection.groupIds),
     reviewerIds: stringList(selection.reviewerIds),
-    excludedReviewerIds: stringList(selection.excludedReviewerIds),
+    excludedInGroup: exclusionList(selection.excludedInGroup),
   };
   selectionCache.set(sessionId, normalized);
 

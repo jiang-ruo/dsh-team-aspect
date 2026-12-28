@@ -235,7 +235,7 @@ async function gate(
 
   // 谁可能参与：会话生效的审查员。
   const candidates = reviewers.filter((reviewer) =>
-    selection ? isSelectedInSession(reviewer, selection) : isReviewerActive(reviewer, groups),
+    selection ? isSelectedInSession(reviewer, selection, groups) : isReviewerActive(reviewer, groups),
   );
   if (candidates.length === 0) return undefined;
 
@@ -323,7 +323,7 @@ async function prepareForTurn(
   const groups = await listGroups();
   const reviewers = await listReviewers();
   const candidates = reviewers.filter((reviewer) =>
-    selection ? isSelectedInSession(reviewer, selection) : isReviewerActive(reviewer, groups),
+    selection ? isSelectedInSession(reviewer, selection, groups) : isReviewerActive(reviewer, groups),
   );
 
   // 没有候选：本轮确实无事可做，标记掉，别每次调用都重读配置。

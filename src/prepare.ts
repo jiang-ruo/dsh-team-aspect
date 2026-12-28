@@ -140,29 +140,6 @@ export async function prepareReviewers(options: {
 
     if (!reason && previous && previous.status === 'ok') {
       toolLists.set(reviewer.id, previous.tools);
-    } else if (reason && !reviewer.toolPrompt.trim()) {
-      // 没填工具审查提示词＝所有工具都要审：直接用当前目录，不问模型。
-      changed = true;
-      const at = new Date(now()).toISOString();
-      const tools = options.catalog.map((tool) => tool.name);
-      state.reviewers[reviewer.id] = {
-        reviewerSnapshot: signature,
-        preparedGeneration: generation,
-        preparedTurn: turn,
-        bootId: options.bootId,
-        tools,
-        status: 'ok',
-      };
-      toolLists.set(reviewer.id, tools);
-      events.push({
-        at,
-        reviewerId: reviewer.id,
-        reviewerName: reviewer.name,
-        kind: 'tool-list',
-        tools,
-        elapsedMs: 0,
-        ...(reason ? { reason } : {}),
-      });
     } else if (reason) {
       const result = await generateToolList({
         llm: options.llm,

@@ -1,9 +1,9 @@
 // 审查员（reviewer）的数据模型与匹配规则。
 //
 // 字段（需求 §5.1）：
-//   purpose / criteria  用户写的意图与判定条件
-//   toolPrompt          工具审查提示词：阶段一据此 + 当前工具列表，让 LLM 得出
-//                       「这个审查员要审哪些工具」
+//   purpose / criteria  用户写的意图与判定条件。这两样就是「工具审查」的全部输入：
+//                       阶段一把目的 + 判定条件 + 当前工具列表交给 LLM，得出
+//                       「这个审查员要审哪些工具」，不再单独让用户写工具提示词。
 //   targets             目标 agent：所有 / 主 agent / 所有子 agent / 按名字 /
 //                       按自然语言描述（后者由阶段一判成员纳入）
 //
@@ -24,20 +24,21 @@ export interface Reviewer {
   name: string;
   purpose: string;
   criteria: string;
-  /** 工具审查提示词：阶段一用它决定这个审查员要审哪些工具。 */
-  toolPrompt: string;
   /** 目标范围集合；空集合等于「所有 agent」。 */
   targets: TargetSpec[];
-  /** 所属审查组；缺省表示未分组，独立生效。 */
-  groupId?: string;
   enabled: boolean;
 }
 
-/** 审查组：一组审查员，可整体启停。 */
+/**
+ * 审查组：一组审查员，可整体启停。
+ * 成员关系**记录在组上**（`members` 是审查员 id 列表）；审查员不保存自己属于哪些组。
+ * 一个审查员可以同时出现在多个组的 members 里。
+ */
 export interface Group {
   id: string;
   name: string;
   enabled: boolean;
+  members: string[];
 }
 
 /** 新建审查组时的输入。 */
@@ -46,38 +47,14 @@ export interface GroupInput {
   enabled: boolean;
 }
 
-/**
- * 按「组拉人」的语义重排成员关系：
- * - 选中的审查员归属该组（原来在别的组会被移过来）；
- * - 原来属于该组但这次没选中的，移出该组；
- * - 其它审查员原样保留。
- * 返回新数组与是否发生变化，写盘交给调用方。
- */
-export function applyGroupMembership(
-  reviewers: readonly Reviewer[],
-  groupId: string,
-  reviewerIds: readonly string[],
-): { reviewers: Reviewer[]; changed: boolean } {
-  const wanted = new Set(reviewerIds);
-  let changed = false;
-
-  const next = reviewers.map((reviewer) => {
-    const shouldJoin = wanted.has(reviewer.id);
-    const belongsHere = reviewer.groupId === groupId;
-
-    if (shouldJoin && !belongsHere) {
-      changed = true;
-      return { ...reviewer, groupId };
-    }
-    if (!shouldJoin && belongsHere) {
-      changed = true;
-      const { groupId: _dropped, ...rest } = reviewer;
-      return rest as Reviewer;
-    }
-    return reviewer;
-  });
-
-  return { reviewers: next, changed };
+/** 把组的成员列表设成给定集合（去重，保序）。 */
+export function withMembers(group: Group, reviewerIds: readonly string[]): Group {
+  const members: string[] = [];
+  for (const id of reviewerIds) {
+    const trimmed = asString(id);
+    if (trimmed && !members.includes(trimmed)) members.push(trimmed);
+  }
+  return { ...group, members };
 }
 
 /**
@@ -89,31 +66,55 @@ export function applyGroupMembership(
 export interface SessionSelection {
   groupIds: string[];
   reviewerIds: string[];
-  /** 已被启用组覆盖、但本会话单独排除的审查员。 */
-  excludedReviewerIds: string[];
+  /**
+   * 组内单独关掉：「在哪个组里关掉哪个成员」。
+   * 只影响**这一个组**的覆盖，不牵连该成员的单独勾选、也不牵连它在其它组的归属。
+   */
+  excludedInGroup: { groupId: string; reviewerId: string }[];
+}
+
+/** 该成员是否在这个组里被单独关掉。 */
+export function isExcludedInGroup(
+  selection: SessionSelection,
+  groupId: string,
+  reviewerId: string,
+): boolean {
+  return (selection.excludedInGroup ?? []).some(
+    (entry) => entry.groupId === groupId && entry.reviewerId === reviewerId,
+  );
 }
 
 /**
  * 审查员是否被本会话选中：
- * 单个排除优先 → 单个选中 → 所属组选中；没有会话设置时视为全部选中。
+ * 1. 单个勾选 → 生效（不受任何组的排除影响）；
+ * 2. 否则看「包含它的组」：任一组被选中、且没有在这个组里被单独关掉 → 生效。
+ *    例如 r1 同属 g1/g2，g1 里被关掉，但 g2 也被选中 → r1 仍然生效。
+ * 没有会话设置时视为全部选中。
  */
-export function isSelectedInSession(reviewer: Reviewer, selection: SessionSelection | undefined): boolean {
+export function isSelectedInSession(
+  reviewer: Reviewer,
+  selection: SessionSelection | undefined,
+  groups: readonly Group[],
+): boolean {
   if (!selection) return true;
-  if ((selection.excludedReviewerIds ?? []).includes(reviewer.id)) return false;
   if (selection.reviewerIds.includes(reviewer.id)) return true;
-  if (reviewer.groupId && selection.groupIds.includes(reviewer.groupId)) return true;
-  return false;
+  return groups.some(
+    (group) =>
+      group.members.includes(reviewer.id) &&
+      selection.groupIds.includes(group.id) &&
+      !isExcludedInGroup(selection, group.id, reviewer.id),
+  );
 }
 
 /**
- * 审查员最终是否生效：自身启用，且所属组（若有）也启用。
- * 组已被删除时按未分组处理，避免审查员被静默「冻结」。
+ * 审查员最终是否生效：自身启用，且包含它的组里**至少有一个**是启用的。
+ * 没有被任何组收录 = 未分组，只看自身启用。
  */
 export function isReviewerActive(reviewer: Reviewer, groups: readonly Group[]): boolean {
   if (!reviewer.enabled) return false;
-  if (!reviewer.groupId) return true;
-  const group = groups.find((entry) => entry.id === reviewer.groupId);
-  return group ? group.enabled : true;
+  const containing = groups.filter((group) => group.members.includes(reviewer.id));
+  if (containing.length === 0) return true;
+  return containing.some((group) => group.enabled);
 }
 
 /** 新建/修改审查员时的输入。 */
@@ -121,11 +122,7 @@ export interface ReviewerInput {
   name: string;
   purpose: string;
   criteria: string;
-  /** 工具审查提示词。 */
-  toolPrompt: string;
   targets: TargetSpec[];
-  /** 所属审查组；缺省表示未分组。 */
-  groupId?: string;
   enabled: boolean;
 }
 
@@ -177,9 +174,6 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
   const criteria = asString(record.criteria);
   if (!criteria) return { ok: false, error: '判定条件不能为空' };
 
-  // 工具审查提示词可空：为空表示「所有工具都要审」。
-  const toolPrompt = asString(record.toolPrompt);
-
   const targetsRaw = Array.isArray(record.targets) ? record.targets : [];
   const targets: TargetSpec[] = [];
   for (const entry of targetsRaw) {
@@ -188,18 +182,14 @@ export function parseReviewerInput(raw: unknown): { ok: true; value: ReviewerInp
     targets.push(spec);
   }
 
-  const groupId = asString(record.groupId);
-
   return {
     ok: true,
     value: {
       name,
       purpose,
       criteria,
-      toolPrompt,
       // 「所有」是默认值：不落盘成条目，空集合即代表它。
       targets: targets.filter((spec) => spec.kind !== 'all'),
-      ...(groupId ? { groupId } : {}),
       // 默认不启用：新建的审查员要显式打开「全局启用」才生效。
       enabled: record.enabled === true,
     },
@@ -229,7 +219,20 @@ export function normalizeGroup(raw: unknown): Group | undefined {
     id,
     name,
     enabled: record.enabled === true,
+    // 成员记在组上；缺字段按空组处理（手写配置时的兜底，不是格式兼容）。
+    members: stringList(record.members),
   };
+}
+
+/** 把任意输入收成去重后的字符串数组。 */
+function stringList(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  for (const item of value) {
+    const text = asString(item);
+    if (text && !out.includes(text)) out.push(text);
+  }
+  return out;
 }
 
 /** 名字匹配：忽略大小写的纯子串，不做通配或正则。 */
@@ -301,7 +304,7 @@ export function activeReviewers(
 
   for (const reviewer of reviewers) {
     if (selection) {
-      if (!isSelectedInSession(reviewer, selection)) continue;
+      if (!isSelectedInSession(reviewer, selection, groups)) continue;
     } else if (!isReviewerActive(reviewer, groups)) {
       continue;
     }
@@ -349,10 +352,8 @@ export function normalizeReviewer(raw: unknown): Reviewer | undefined {
     name,
     purpose: typeof record.purpose === 'string' ? record.purpose : '',
     criteria: typeof record.criteria === 'string' ? record.criteria : '',
-    toolPrompt: typeof record.toolPrompt === 'string' ? record.toolPrompt : '',
     // 「所有」是默认值：不落盘成条目，空集合即代表它。
     targets: targets.filter((spec) => spec.kind !== 'all'),
-    ...(asString(record.groupId) ? { groupId: asString(record.groupId) } : {}),
     // 默认不启用：缺这个字段一律按停用处理。
     enabled: record.enabled === true,
   };

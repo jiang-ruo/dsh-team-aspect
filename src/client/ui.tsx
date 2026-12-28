@@ -262,22 +262,6 @@ export function ReviewerForm({
             />
           </Collapse>
 
-          <Collapse
-            title="工具审查"
-            summary={
-              draft.toolPrompt.trim() ? `已填写（${draft.toolPrompt.trim().length} 字）` : '所有工具'
-            }
-          >
-            <textarea
-              className="dta-textarea"
-              rows={2}
-              value={draft.toolPrompt}
-              placeholder="所有工具（可以用自然语言描述需要审查的工具类型）"
-              onChange={(event: { target: { value: string } }) =>
-                onChange({ toolPrompt: event.target.value })
-              }
-            />
-          </Collapse>
         </div>
 
         <div className="dta-modal-foot">

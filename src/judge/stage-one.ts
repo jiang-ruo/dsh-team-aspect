@@ -1,13 +1,13 @@
 // 阶段一：准备（需求 §4A.2）。
 //
 // 两件事：
-//   1. 按「目的 + 工具审查提示词 + 当前完整工具列表」生成这个审查员要审的工具清单；
+//   1. 按「目的 + 判定条件 + 当前完整工具列表」生成这个审查员要审的工具清单；
 //      每个审查员单独一次请求，绝不合并。
 //   2. 提示词型目标：成员第一次要执行工具时，判一次「这个成员纳不纳入」。
 //
 // 重算条件（刻意简单，不算指纹）：
 //   · 没有准备记录；
-//   · 审查员被编辑（目的 / 判定条件 / 工具审查提示词 / 目标范围）；
+//   · 审查员被编辑（目的 / 判定条件 / 目标范围）；
 //   · **出现了以前没见过的工具名**——只看新增；工具被删不重算，
 //     同一个工具删了又加也不重算（名字见过就不算新）。
 //   · 上次准备失败（重试）。
@@ -28,7 +28,7 @@ export interface ToolCatalogEntry {
 
 /** 审查员定义签名：改名不算变，其余实质字段变了才重算。 */
 export function reviewerSignature(reviewer: Reviewer): string {
-  return JSON.stringify([reviewer.purpose, reviewer.criteria, reviewer.toolPrompt, reviewer.targets]);
+  return JSON.stringify([reviewer.purpose, reviewer.criteria, reviewer.targets]);
 }
 
 /**
@@ -52,14 +52,14 @@ const TOOL_SYSTEM = [
 
 /** 拼「生成工具清单」的提示词。 */
 export function buildToolListPrompt(
-  reviewer: Pick<Reviewer, 'name' | 'purpose' | 'toolPrompt'>,
+  reviewer: Pick<Reviewer, 'name' | 'purpose' | 'criteria'>,
   tools: readonly ToolCatalogEntry[],
 ): { system: string; user: string } {
   const lines: string[] = [];
   lines.push('# 审查员');
   lines.push(`名称：${reviewer.name}`);
   lines.push(`目的（用户意图）：${reviewer.purpose}`);
-  lines.push(`工具审查提示词：${reviewer.toolPrompt}`);
+  lines.push(`判定条件：${reviewer.criteria}`);
   lines.push('');
   lines.push(`# 当前可用工具（共 ${tools.length} 个）`);
   for (const tool of tools) lines.push(`- ${tool.name}：${tool.description}`);

@@ -14,52 +14,92 @@ import type { Group, Reviewer, SessionSelection } from './types.ts';
 /** 面板宽度（定位时要保证不超出视口）。 */
 const PANEL_WIDTH = 210;
 
-/** 当前生效的基础集合：全局启用状态下的组与「未被已选组覆盖」的审查员。 */
-function effectiveSelection(groups: readonly Group[], reviewers: readonly Reviewer[]): SessionSelection {
-  const enabledGroups = groups.filter((group) => group.enabled);
-  const groupIds = enabledGroups.map((group) => group.id);
-  const activeGroupIds = new Set(groupIds);
+/** 空选择：本会话还没单独设置时用它（不预先勾任何项）。 */
+const EMPTY_SELECTION: SessionSelection = { groupIds: [], reviewerIds: [], excludedInGroup: [] };
 
-  const reviewerIds = reviewers
-    .filter((reviewer) => reviewer.enabled)
-    .filter((reviewer) => !reviewer.groupId || !activeGroupIds.has(reviewer.groupId))
-    .map((reviewer) => reviewer.id);
+/** 这个成员是否在指定组里被单独关掉。 */
+function excludedHere(selection: SessionSelection, groupId: string, reviewerId: string): boolean {
+  return (selection.excludedInGroup ?? []).some(
+    (entry) => entry.groupId === groupId && entry.reviewerId === reviewerId,
+  );
+}
 
-  return { groupIds, reviewerIds, excludedReviewerIds: [] };
+/**
+ * 全局配置下一共有多少审查员会生效（只用于 chip 上的数字）。
+ * 全局模式下不往面板里预先勾选，但数字要照实显示。
+ */
+function globalActiveCount(groups: readonly Group[], reviewers: readonly Reviewer[]): number {
+  return reviewers.filter((reviewer) => {
+    if (!reviewer.enabled) return false;
+    const containing = groups.filter((group) => group.members.includes(reviewer.id));
+    if (containing.length === 0) return true;
+    return containing.some((group) => group.enabled);
+  }).length;
+}
+
+/** 显式选择下实际会生效的审查员数（与宿主判定同一套规则）。 */
+function selectionActiveCount(
+  selection: SessionSelection,
+  groups: readonly Group[],
+  reviewers: readonly Reviewer[],
+): number {
+  return reviewers.filter((reviewer) => {
+    if (selection.reviewerIds.includes(reviewer.id)) return true;
+    return groups.some(
+      (group) =>
+        group.members.includes(reviewer.id) &&
+        selection.groupIds.includes(group.id) &&
+        !excludedHere(selection, group.id, reviewer.id),
+    );
+  }).length;
 }
 
 function toggle(list: readonly string[], id: string): string[] {
   return list.includes(id) ? list.filter((entry) => entry !== id) : [...list, id];
 }
 
-/** 某个审查员此刻是否生效（组覆盖 + 单个排除 + 单个选中）。 */
-function memberChecked(selection: SessionSelection, reviewer: Reviewer): boolean {
-  if (selection.excludedReviewerIds.includes(reviewer.id)) return false;
-  if (selection.reviewerIds.includes(reviewer.id)) return true;
-  return reviewer.groupId ? selection.groupIds.includes(reviewer.groupId) : false;
+/**
+ * 某个审查员此刻是否勾选。
+ * - 传了 `ofGroupId`（组展开里）：只看这个组——组已选即勾上，可被「单独关掉」抵消；
+ *   不看单个勾选名单，审查员页签的勾选不会让它亮起来。
+ * - 不传（审查员页签）：只看单个勾选，不受所属组影响——两个页签互不联动。
+ */
+function memberChecked(selection: SessionSelection, group: Group | undefined, reviewerId: string): boolean {
+  if (!group) return false;
+  if (!group.members.includes(reviewerId)) return false;
+  if (!selection.groupIds.includes(group.id)) return false;
+  return !excludedHere(selection, group.id, reviewerId);
 }
 
 /**
- * 切换一个成员：
- * - 组已启用时，取消勾选记入「排除」，重新勾选移出排除；
- * - 组未启用时，按单个审查员增删。
+ * 切换组展开里的成员：只动「排除名单」，绝不写单个勾选名单。
+ * 组未选中时成员行是禁用的（此时组本来就不生效，没有可关的东西）。
  */
-function toggleMemberIn(selection: SessionSelection, reviewer: Reviewer): SessionSelection {
-  const inGroup = reviewer.groupId ? selection.groupIds.includes(reviewer.groupId) : false;
-  const excluded = selection.excludedReviewerIds.includes(reviewer.id);
-  const checked = memberChecked(selection, reviewer);
+function toggleMemberInGroup(
+  selection: SessionSelection,
+  reviewer: Reviewer,
+  group: Group,
+): SessionSelection {
+  const groupId = group.id;
+  const inGroup = group.members.includes(reviewer.id) && selection.groupIds.includes(groupId);
+  if (!inGroup) return selection;
 
-  if (inGroup) {
-    return {
-      ...selection,
-      excludedReviewerIds: checked ? [...selection.excludedReviewerIds, reviewer.id] : selection.excludedReviewerIds.filter((id) => id !== reviewer.id),
-    };
-  }
+  const checked = memberChecked(selection, group, reviewer.id);
+  return {
+    ...selection,
+    excludedInGroup: checked
+      ? [...selection.excludedInGroup, { groupId, reviewerId: reviewer.id }]
+      : selection.excludedInGroup.filter(
+          (entry) => !(entry.groupId === groupId && entry.reviewerId === reviewer.id),
+        ),
+  };
+}
 
+/** 切换审查员页签里的成员：只改「单个勾选」这一份名单，不碰组，也不碰排除名单。 */
+function toggleMemberAlone(selection: SessionSelection, reviewer: Reviewer): SessionSelection {
   return {
     ...selection,
     reviewerIds: toggle(selection.reviewerIds, reviewer.id),
-    excludedReviewerIds: excluded ? selection.excludedReviewerIds.filter((id) => id !== reviewer.id) : selection.excludedReviewerIds,
   };
 }
 
@@ -152,7 +192,7 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
   const [tab, setTab] = useState<'groups' | 'reviewers'>('groups');
   const [groups, setGroups] = useState<Group[]>([]);
   const [reviewers, setReviewers] = useState<Reviewer[]>([]);
-  const [draft, setDraft] = useState<SessionSelection>({ groupIds: [], reviewerIds: [], excludedReviewerIds: [] });
+  const [draft, setDraft] = useState<SessionSelection>(EMPTY_SELECTION);
   const [explicit, setExplicit] = useState(false);
   /** 展开了成员的审查组 id。 */
   const [expanded, setExpanded] = useState<string[]>([]);
@@ -173,7 +213,7 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
         setDraft(state.selection);
         setExplicit(true);
       } else {
-        setDraft(effectiveSelection(state.groups, state.reviewers));
+        setDraft(EMPTY_SELECTION);
         setExplicit(false);
       }
       setError('');
@@ -181,6 +221,11 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
       setError(String(cause instanceof Error ? cause.message : cause));
     }
   }, [sessionId]);
+
+  // 一进页面就拉一次：chip 上的数字不能等到点开面板才出现。
+  useEffect(() => {
+    void reload();
+  }, [reload]);
 
   /** 面板贴着按钮：左边缘对齐，浮在按钮上方。 */
   const placePanel = useCallback(() => {
@@ -241,7 +286,7 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
     if (!sessionId) return;
     try {
       await clearSession(sessionId);
-      setDraft(effectiveSelection(groups, reviewers));
+      setDraft(EMPTY_SELECTION);
       setExplicit(false);
       setError('');
     } catch (cause) {
@@ -251,10 +296,13 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
 
   /** 取消「使用全局配置」：把当前生效集合固化成本会话的显式设置。 */
   const makeExplicit = async () => {
-    await persist(effectiveSelection(groups, reviewers));
+    await persist(EMPTY_SELECTION);
   };
 
-  const count = draft.groupIds.length + draft.reviewerIds.length;
+  // 两种模式都用同一个口径：本会话实际会生效的审查员人数。
+  const count = explicit
+    ? selectionActiveCount(draft, groups, reviewers)
+    : globalActiveCount(groups, reviewers);
 
   return (
     <div className="dta-chip-wrap">
@@ -272,7 +320,7 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
           <ChipIcon />
         </span>
         <span className="dta-chip-label">审查</span>
-        {explicit && count > 0 ? <span className="dta-chip-badge">{count}</span> : null}
+        {count > 0 ? <span className="dta-chip-badge">{count}</span> : null}
         <span className="dta-chip-chevron" aria-hidden>
           <Chevron open={open} />
         </span>
@@ -317,7 +365,9 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
                     <div className="dta-empty">还没有审查组</div>
                   ) : (
                     groups.map((group) => {
-                      const members = reviewers.filter((reviewer) => reviewer.groupId === group.id);
+                      const members = group.members
+                        .map((memberId) => reviewers.find((reviewer) => reviewer.id === memberId))
+                        .filter((reviewer): reviewer is Reviewer => reviewer !== undefined);
                       const isOpen = expanded.includes(group.id);
                       return (
                         <div className="dta-group" key={group.id}>
@@ -354,10 +404,14 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
                                 <div className="dta-member" key={reviewer.id}>
                                   <PickRow
                                     label={reviewer.name}
-                                    checked={memberChecked(draft, reviewer)}
-                                    disabled={!explicit}
-                                    title={reviewer.enabled ? '单独关掉这个成员' : '全局默认停用；本会话勾选即生效'}
-                                    onToggle={() => void persist(toggleMemberIn(draft, reviewer))}
+                                    checked={memberChecked(draft, group, reviewer.id)}
+                                    disabled={!explicit || !draft.groupIds.includes(group.id)}
+                                    title={
+                                      draft.groupIds.includes(group.id)
+                                        ? '在本会话里单独关掉这个成员'
+                                        : '先勾选这个审查组，才能单独调整成员'
+                                    }
+                                    onToggle={() => void persist(toggleMemberInGroup(draft, reviewer, group))}
                                   />
                                 </div>
                               ))
@@ -374,10 +428,10 @@ export function SessionReviewerChip(props: { sessionId?: string }) {
                     <PickRow
                       key={reviewer.id}
                       label={reviewer.name}
-                      checked={memberChecked(draft, reviewer)}
+                      checked={memberChecked(draft, undefined, reviewer.id)}
                       disabled={!explicit}
-                      title={reviewer.groupId ? '该成员由所选审查组覆盖' : undefined}
-                      onToggle={() => void persist(toggleMemberIn(draft, reviewer))}
+                      title="这里只控制单独勾选"
+                      onToggle={() => void persist(toggleMemberAlone(draft, reviewer))}
                     />
                   ))
                 )}

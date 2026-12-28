@@ -14,7 +14,6 @@ import { fileURLToPath } from 'node:url';
 import { apply, name } from '../src/index.ts';
 import {
   activeReviewers,
-  applyGroupMembership,
   describeTargets,
   isReviewerActive,
   isSelectedInSession,
@@ -23,6 +22,7 @@ import {
   normalizeGroup,
   parseGroupInput,
   parseReviewerInput,
+  withMembers,
 } from '../src/reviewers/model.ts';
 import type { AgentIdentity, Group, Reviewer } from '../src/reviewers/model.ts';
 import { registerReviewerRoutes, REVIEWERS_PATH } from '../src/api/reviewers.ts';
@@ -201,19 +201,17 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
   assert.deepEqual(routes, [REVIEWERS_PATH]);
 });
 
-test('审查员输入校验：名称/目的/判定条件必填，工具审查提示词可空', () => {
-  const bad = parseReviewerInput({ name: '', purpose: 'x', criteria: 'y', toolPrompt: 'z' });
+test('审查员输入校验：名称/目的/判定条件必填', () => {
+  const bad = parseReviewerInput({ name: '', purpose: 'x', criteria: 'y' });
   assert.equal(bad.ok, false);
 
-  const noToolPrompt = parseReviewerInput({ name: 'n', purpose: 'p', criteria: 'c' });
-  assert.equal(noToolPrompt.ok, true, '工具审查提示词可空（＝所有工具）');
-  if (noToolPrompt.ok) assert.equal(noToolPrompt.value.toolPrompt, '');
+  const noCriteria = parseReviewerInput({ name: 'n', purpose: 'p' });
+  assert.equal(noCriteria.ok, false, '判定条件是必填项');
 
   const ok = parseReviewerInput({
     name: '日志守卫',
     purpose: '不要动旧日志',
     criteria: '删除 .log 文件算违反',
-    toolPrompt: '会写文件或执行命令的工具',
   });
   assert.equal(ok.ok, true);
   if (!ok.ok) return;
@@ -225,7 +223,6 @@ test('审查员输入校验：名称/目的/判定条件必填，工具审查提
     name: 'n',
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: 't',
     targets: [{ kind: 'all' }, { kind: 'root' }],
   });
   assert.equal(withAll.ok, true);
@@ -279,9 +276,9 @@ const stageOneReviewer = (over: Partial<Reviewer> = {}): Reviewer => ({
   name: '命令守卫',
   purpose: '不许执行危险命令',
   criteria: '删除或越界写入算违反',
-  toolPrompt: '会执行命令或写文件的工具',
   targets: [],
-  enabled: true,  ...over,
+  enabled: true,
+  ...over,
 });
 
 /** 只会回答「挑 pwsh」的假模型。 */
@@ -323,7 +320,7 @@ test('阶段一：审查员签名只对实质字段变化敏感，改名不算',
   assert.equal(reviewerSignature(stageOneReviewer()), reviewerSignature(stageOneReviewer({ name: '改名了' })));
   assert.notEqual(
     reviewerSignature(stageOneReviewer()),
-    reviewerSignature(stageOneReviewer({ toolPrompt: '只看只读查询' })),
+    reviewerSignature(stageOneReviewer({ criteria: '只看只读查询' })),
   );
 });
 
@@ -539,26 +536,27 @@ test('阶段一：还没有工具集 → 什么都不做；下一轮工具集出
   assert.deepEqual(withTools.toolLists.get('r1'), ['pwsh']);
 });
 
-test('阶段一：工具审查提示词为空 → 所有工具都要审，且不问模型', async () => {
+test('阶段一：每个审查员都单独问一次模型，不因缺字段走捷径', async () => {
   let calls = 0;
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      throw new Error('不该被调用');
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh","read","write"]}' };
+      yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
 
   const result = await prepareReviewers({
     llm,
     route: { provider: 'p', model: 'm' },
-    reviewers: [stageOneReviewer({ toolPrompt: '' })],
+    reviewers: [stageOneReviewer()],
     bootId: 'boot-1',
     catalog: CATALOG,
     generation: 1,
     state: emptyState(),
   });
 
-  assert.equal(calls, 0, '空提示词不该请求模型');
+  assert.equal(calls, 1, '每个审查员一次请求');
   assert.deepEqual(result.toolLists.get('r1'), ['pwsh', 'read', 'write']);
   assert.equal(result.state.reviewers.r1?.status, 'ok');
 });
@@ -629,9 +627,9 @@ test('审查员命中：会话生效 + 工具清单 + 目标三者都满足', ()
     name: '日志守卫',
     purpose: '不要动旧日志',
     criteria: '删除 .log 算违反',
-    toolPrompt: '会执行命令或写文件的工具',
     targets: [{ kind: 'all' }],
-    enabled: true,  };
+    enabled: true,
+  };
   const call = { name: 'pwsh', arguments: { command: 'Get-ChildItem' } };
   const root: AgentIdentity = { kind: 'root', id: 'root-1' };
 
@@ -652,18 +650,16 @@ test('审查员命中：会话生效 + 工具清单 + 目标三者都满足', ()
 });
 
 test('审查组：组停用时组内成员整体失效，未分组独立生效', () => {
-  const group: Group = { id: 'g1', name: '写文件前必审', enabled: false };
+  const group: Group = { id: 'g1', name: '写文件前必审', enabled: false, members: ['r1'] };
   const inGroup: Reviewer = {
     id: 'r1',
     name: '日志守卫',
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: '任意工具',
     targets: [],
-    groupId: 'g1',
-    enabled: true,  };
-  const { groupId: _dropped, ...rest } = inGroup;
-  const standalone: Reviewer = rest;
+    enabled: true,
+  };
+  const standalone: Reviewer = { ...inGroup, id: 'r2' };
 
   assert.equal(isReviewerActive(inGroup, [{ ...group, enabled: true }]), true);
   assert.equal(isReviewerActive(inGroup, [group]), false, '组停用 → 成员不生效');
@@ -673,16 +669,15 @@ test('审查组：组停用时组内成员整体失效，未分组独立生效',
 });
 
 test('审查组：activeReviewers 过滤掉停用组的成员', () => {
-  const group: Group = { id: 'g1', name: '组A', enabled: false };
+  const group: Group = { id: 'g1', name: '组A', enabled: false, members: ['r1'] };
   const reviewer: Reviewer = {
     id: 'r1',
     name: '日志守卫',
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
-    groupId: 'g1',
-    enabled: true,  };
+    enabled: true,
+  };
   const call = { name: 'pwsh', arguments: {} };
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
 
@@ -694,58 +689,62 @@ test('审查组：activeReviewers 过滤掉停用组的成员', () => {
   );
 });
 
-test('组拉人：选中的移入本组，取消的移出，别的组不受影响', () => {
-  const make = (id: string, groupId?: string): Reviewer => ({
-    id,
-    name: id,
-    purpose: 'p',
-    criteria: 'c',
-    toolPrompt: '任意工具',
-    targets: [],
-    ...(groupId ? { groupId } : {}),
-    enabled: true,  });
+test('组成员记在组上：整组替换成员名单并去重', () => {
+  const empty: Group = { id: 'g1', name: '组A', enabled: true, members: [] };
+  assert.deepEqual(withMembers(empty, ['r1', 'r2']).members, ['r1', 'r2']);
+  assert.deepEqual(withMembers(empty, ['r1', 'r1', 'r2']).members, ['r1', 'r2'], '去重');
+  assert.deepEqual(withMembers({ ...empty, members: ['r1', 'r2'] }, ['r2']).members, ['r2'], '整组替换');
+});
 
-  const before = [make('a'), make('b', 'g1'), make('c', 'g2')];
-  const result = applyGroupMembership(before, 'g1', ['a']);
+test('一个审查员可同时出现在多个组，各组的成员名单互不影响', () => {
+  const g1: Group = { id: 'g1', name: '组A', enabled: true, members: ['r1'] };
+  const g2: Group = { id: 'g2', name: '组B', enabled: true, members: ['r1'] };
 
-  assert.equal(result.changed, true);
-  assert.equal(result.reviewers[0]?.groupId, 'g1', 'a 被拉进 g1');
-  assert.equal('groupId' in (result.reviewers[1] ?? {}), false, 'b 被移出 g1');
-  assert.equal(result.reviewers[2]?.groupId, 'g2', 'c 仍属 g2');
-
-  // 再按同样选择跑一次：没有变化
-  const steady = applyGroupMembership(result.reviewers, 'g1', ['a']);
-  assert.equal(steady.changed, false);
+  // 从 g2 里去掉 r1：g1 的成员名单不受影响
+  const groups = [g1, withMembers(g2, [])];
+  assert.deepEqual(groups[0]?.members, ['r1']);
+  assert.deepEqual(groups[1]?.members, []);
 });
 
 test('会话级选择：审查组与审查员可混选，未设置的会话全部生效', () => {
-  const make = (id: string, groupId?: string): Reviewer => ({
+  const make = (id: string): Reviewer => ({
     id,
     name: id,
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
-    ...(groupId ? { groupId } : {}),
-    enabled: true,  });
+    enabled: true,
+  });
 
-  const inGroup1 = make('r1', 'g1');
-  const inGroup2 = make('r2', 'g2');
+  const inGroup1 = make('r1');
+  const inGroup2 = make('r2');
   const standalone = make('r3');
+  const groups: Group[] = [
+    { id: 'g1', name: '组A', enabled: true, members: ['r1'] },
+    { id: 'g2', name: '组B', enabled: true, members: ['r2'] },
+  ];
 
   // 没设置 → 全部选中
-  assert.equal(isSelectedInSession(inGroup1, undefined), true);
-  assert.equal(isSelectedInSession(standalone, undefined), true);
+  assert.equal(isSelectedInSession(inGroup1, undefined, groups), true);
+  assert.equal(isSelectedInSession(standalone, undefined, groups), true);
 
   // 选「组 1 + 审查员 3」：组 1 的成员与 r3 生效，组 2 的不生效
-  const selection = { groupIds: ['g1'], reviewerIds: ['r3'], excludedReviewerIds: [] };
-  assert.equal(isSelectedInSession(inGroup1, selection), true);
-  assert.equal(isSelectedInSession(inGroup2, selection), false);
-  assert.equal(isSelectedInSession(standalone, selection), true);
+  const selection = { groupIds: ['g1'], reviewerIds: ['r3'], excludedInGroup: [] };
+  assert.equal(isSelectedInSession(inGroup1, selection, groups), true);
+  assert.equal(isSelectedInSession(inGroup2, selection, groups), false);
+  assert.equal(isSelectedInSession(standalone, selection, groups), true);
 
-  // 组仍启用，但组内某个成员被单独关掉
-  const withExclusion = { groupIds: ['g1'], reviewerIds: [], excludedReviewerIds: ['r1'] };
-  assert.equal(isSelectedInSession(inGroup1, withExclusion), false, '被排除的成员不生效');
+  // 组仍启用，但组内某个成员在「这个组里」被单独关掉
+  const withExclusion = {
+    groupIds: ['g1'],
+    reviewerIds: [],
+    excludedInGroup: [{ groupId: 'g1', reviewerId: 'r1' }],
+  };
+  assert.equal(
+    isSelectedInSession(inGroup1, withExclusion, groups),
+    false,
+    '在 g1 里关掉 → 不再因 g1 生效',
+  );
 
   // 闸门层面同样生效
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
@@ -753,27 +752,50 @@ test('会话级选择：审查组与审查员可混选，未设置的会话全�
     [inGroup1, inGroup2, standalone],
     { name: 'pwsh' },
     rootIdentity,
-    [],
+    groups,
     selection,
     filterFor('r1', 'r2', 'r3'),
   );
   assert.deepEqual(matched.map((entry) => entry.reviewer.id), ['r1', 'r3']);
 });
 
-test('排除优先于单个选中：同时出现时按排除处理', () => {
+test('组内排除只影响那一个组：另一个组仍收录时照样生效', () => {
   const reviewer: Reviewer = {
     id: 'r1',
     name: 'r1',
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: '任意工具',
     targets: [],
-    groupId: 'g1',
-    enabled: true,  };
-  assert.equal(
-    isSelectedInSession(reviewer, { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: ['r1'] }),
-    false,
-  );
+    enabled: true,
+  };
+  const groups: Group[] = [
+    { id: 'g1', name: '组A', enabled: true, members: ['r1'] },
+    { id: 'g2', name: '组B', enabled: true, members: ['r1'] },
+  ];
+
+  // 两个组都选中，但在 g1 里把 r1 关掉 → g2 仍覆盖，r1 生效
+  const bothGroups = {
+    groupIds: ['g1', 'g2'],
+    reviewerIds: [],
+    excludedInGroup: [{ groupId: 'g1', reviewerId: 'r1' }],
+  };
+  assert.equal(isSelectedInSession(reviewer, bothGroups, groups), true, 'g2 仍收录 → 生效');
+
+  // 只选 g1 且 g1 里关掉 → 不生效
+  const onlyG1 = {
+    groupIds: ['g1'],
+    reviewerIds: [],
+    excludedInGroup: [{ groupId: 'g1', reviewerId: 'r1' }],
+  };
+  assert.equal(isSelectedInSession(reviewer, onlyG1, groups), false);
+
+  // 单独勾选不受任何组内排除影响
+  const alone = {
+    groupIds: ['g1'],
+    reviewerIds: ['r1'],
+    excludedInGroup: [{ groupId: 'g1', reviewerId: 'r1' }],
+  };
+  assert.equal(isSelectedInSession(reviewer, alone, groups), true, '单独勾选优先于组内排除');
 });
 
 test('会话选择优先于全局开关：全局停用的审查员在会话里勾上就生效', () => {
@@ -782,11 +804,11 @@ test('会话选择优先于全局开关：全局停用的审查员在会话里�
     name: 'r1',
     purpose: 'p',
     criteria: 'c',
-    toolPrompt: '会执行命令或写文件的工具',
     targets: [],
-    enabled: false,  };
+    enabled: false,
+  };
   const rootIdentity: AgentIdentity = { kind: 'root', id: 'root-1' };
-  const selection = { groupIds: [], reviewerIds: ['r1'], excludedReviewerIds: [] };
+  const selection = { groupIds: [], reviewerIds: ['r1'], excludedInGroup: [] };
 
   assert.equal(
     activeReviewers([reviewer], { name: 'pwsh' }, rootIdentity, [], selection, filterFor('r1')).length,

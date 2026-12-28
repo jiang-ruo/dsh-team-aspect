@@ -215,7 +215,6 @@ export function ManagementPage() {
             name: draft.name,
             purpose: draft.purpose,
             criteria: draft.criteria,
-            toolPrompt: draft.toolPrompt,
             targets: draft.targets,
             enabled: draft.enabled,
           },
@@ -322,7 +321,6 @@ export function ManagementPage() {
     name: reviewer.name,
     purpose: reviewer.purpose,
     criteria: reviewer.criteria,
-    toolPrompt: reviewer.toolPrompt,
     enabled: reviewer.enabled,
     targets: reviewer.targets,
     targetKind: 'describe',
@@ -391,16 +389,14 @@ export function ManagementPage() {
                 <GroupRow
                   key={group.id}
                   group={group}
-                  count={reviewers.filter((reviewer) => reviewer.groupId === group.id).length}
+                  count={group.members.length}
                   busy={busy}
                   onToggle={() => void toggleGroup(group)}
                   onEdit={() => {
                     setGroupDraft({
                       id: group.id,
                       name: group.name,
-                      memberIds: reviewers
-                        .filter((reviewer) => reviewer.groupId === group.id)
-                        .map((reviewer) => reviewer.id),
+                      memberIds: [...group.members],
                     });
                     setGroupError('');
                   }}
@@ -459,9 +455,11 @@ export function ManagementPage() {
                   <div className="dta-empty">还没有审查员，先去左边添加</div>
                 ) : (
                   reviewers.map((reviewer) => {
-                    const other = reviewer.groupId && reviewer.groupId !== groupDraft.id
-                      ? groups.find((group) => group.id === reviewer.groupId)?.name
-                      : undefined;
+                    // 成员记在组上：这里只列出「除本组以外」还收了它的组。
+                    const otherGroups = groups
+                      .filter((group) => group.id !== groupDraft.id && group.members.includes(reviewer.id))
+                      .map((group) => group.name)
+                      .filter((name): name is string => Boolean(name));
                     return (
                       <label className="dta-check-item" key={reviewer.id}>
                         <input
@@ -470,7 +468,9 @@ export function ManagementPage() {
                           onChange={() => toggleMember(reviewer.id)}
                         />
                         <span className="dta-check-name">{reviewer.name}</span>
-                        {other ? <span className="dta-section-meta">现属：{other}</span> : null}
+                        {otherGroups.length > 0 ? (
+                          <span className="dta-section-meta">另属：{otherGroups.join(' / ')}</span>
+                        ) : null}
                       </label>
                     );
                   })

@@ -16,27 +16,24 @@ export interface Reviewer {
   name: string;
   purpose: string;
   criteria: string;
-  /** 工具审查提示词：阶段一据此挑出要审的工具。 */
-  toolPrompt: string;
   targets: TargetSpec[];
-  /** 所属审查组；缺省表示未分组。 */
-  groupId?: string;
   enabled: boolean;
 }
 
-/** 一个审查组：可整体启停。 */
+/** 一个审查组：成员记录在组上（members 是审查员 id），可整体启停。 */
 export interface Group {
   id: string;
   name: string;
   enabled: boolean;
+  members: string[];
 }
 
 /** 会话级选择：本会话启用哪些审查组 / 审查员（可混选）。 */
 export interface SessionSelection {
   groupIds: string[];
   reviewerIds: string[];
-  /** 已被启用组覆盖、但本会话单独关掉的审查员。 */
-  excludedReviewerIds: string[];
+  /** 组内单独关掉：「在哪个组里关掉哪个成员」。 */
+  excludedInGroup: { groupId: string; reviewerId: string }[];
 }
 
 /** 「添加审查员」表单的草稿。 */
@@ -44,8 +41,6 @@ export interface Draft {
   name: string;
   purpose: string;
   criteria: string;
-  /** 工具审查提示词。 */
-  toolPrompt: string;
   enabled: boolean;
   targets: TargetSpec[];
   targetKind: TargetKind;
@@ -56,7 +51,6 @@ export const EMPTY_DRAFT: Draft = {
   name: '',
   purpose: '',
   criteria: '',
-  toolPrompt: '',
   enabled: false,
   targets: [],
   targetKind: 'describe',
