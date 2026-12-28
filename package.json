@@ -1,12 +1,13 @@
 {
   "name": "dsh-team-aspect",
-  "version": "0.0.1",
+  "version": "0.0.2",
   "description": "User-defined action review framework for DSH agents: natural-language interceptors, an LLM judge before every tool call, and a per-session audit trail.",
   "type": "module",
   "main": "./dist/index.js",
   "exports": {
     ".": "./dist/index.js",
-    "./client": "./dist/client.js"
+    "./client": "./dist/client.js",
+    "./package.json": "./package.json"
   },
   "files": [
     "dist",
@@ -32,7 +33,7 @@
   },
   "engines": {
     "node": ">=22",
-    "dsh": ">=0.3.0-rc.4 <0.4.0-0"
+    "dsh": "^0.4.0-rc.1"
   },
   "keywords": [
     "dsh",

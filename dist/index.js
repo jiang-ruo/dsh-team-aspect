@@ -1616,8 +1616,9 @@ async function readSubagentLabel(agent) {
   if (!session?.readEvents) return void 0;
   try {
     const events = await session.readEvents();
-    for (const event of events) {
-      if (event.type !== "subagent/descriptor") continue;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (!event || event.type !== "subagent/descriptor") continue;
       const data = event.data;
       if (typeof data?.label === "string" && data.label.trim()) return data.label.trim();
     }

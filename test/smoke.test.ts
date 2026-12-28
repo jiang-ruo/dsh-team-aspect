@@ -56,6 +56,61 @@ import type { ReviewerFilter } from '../src/reviewers/model.ts';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 
+/** 本次适配的 DSH 运行版本（与安装的 `@deepseek-ai/dsh` 版本一致）。 */
+const RUNNING_DSH = '0.4.0-rc.1';
+
+/** 拆出 `x.y.z[-pre]`，比较用。 */
+function parseVersion(text: string): { parts: number[]; pre: string[] } | undefined {
+  const match = /^(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?$/.exec(text.trim());
+  if (!match) return undefined;
+  return {
+    parts: [Number(match[1]), Number(match[2]), Number(match[3])],
+    pre: match[4] ? match[4].split('.') : [],
+  };
+}
+
+/** semver 序：先比 x.y.z，再比预发布标识（无预发布 > 有预发布）。 */
+function compareVersion(a: { parts: number[]; pre: string[] }, b: { parts: number[]; pre: string[] }): number {
+  for (let index = 0; index < 3; index += 1) {
+    const left = a.parts[index] ?? 0;
+    const right = b.parts[index] ?? 0;
+    if (left !== right) return left < right ? -1 : 1;
+  }
+  if (a.pre.length === 0 || b.pre.length === 0) {
+    if (a.pre.length === b.pre.length) return 0;
+    return a.pre.length === 0 ? 1 : -1;
+  }
+  const length = Math.max(a.pre.length, b.pre.length);
+  for (let index = 0; index < length; index += 1) {
+    const left = a.pre[index];
+    const right = b.pre[index];
+    if (left === undefined) return -1;
+    if (right === undefined) return 1;
+    if (left === right) continue;
+    const leftNumber = /^\d+$/.test(left);
+    const rightNumber = /^\d+$/.test(right);
+    if (leftNumber && rightNumber) return Number(left) < Number(right) ? -1 : 1;
+    if (leftNumber !== rightNumber) return leftNumber ? -1 : 1;
+    return left < right ? -1 : 1;
+  }
+  return 0;
+}
+
+/**
+ * 判 `engines.dsh` 是否接受某版本。只实现本插件实际会用到的 `^` 形式：
+ * 0.x 锁次版本，其余锁主版本；预发布标识参与比较。
+ */
+function acceptsDshRange(range: string, version: string): boolean {
+  const match = /^\^(.+)$/.exec(range.trim());
+  if (!match) throw new Error(`不支持的 engines.dsh 写法：${range}`);
+  const base = parseVersion(match[1] ?? '');
+  const target = parseVersion(version);
+  if (!base || !target) throw new Error(`无法比较的版本：${range} / ${version}`);
+  if (compareVersion(target, base) < 0) return false;
+  if (base.parts[0] === 0) return target.parts[0] === 0 && target.parts[1] === base.parts[1];
+  return target.parts[0] === base.parts[0];
+}
+
 interface Manifest {
   name: string;
   main: string;
@@ -77,7 +132,12 @@ test('清单声明 host / client 双入口与 bundle patch', () => {
   assert.equal(manifest.dsh.client.platform, 'web');
   assert.equal(manifest.exports['.'], './dist/index.js');
   assert.equal(manifest.exports['./client'], './dist/client.js');
+  assert.equal(manifest.exports['./package.json'], './package.json', '用了 exports 就要暴露清单，否则标题/描述回退失效');
   assert.ok(manifest.engines.dsh, 'engines.dsh 缺失');
+  // 范围必须接受本次适配的运行版本，并且不能一路放行到下一个破坏性版本。
+  assert.equal(acceptsDshRange(manifest.engines.dsh as string, RUNNING_DSH), true, `engines.dsh 不接受运行版本 ${RUNNING_DSH}`);
+  assert.equal(acceptsDshRange(manifest.engines.dsh as string, '0.5.0'), false, 'engines.dsh 不该接受 0.5.0');
+  assert.equal(acceptsDshRange(manifest.engines.dsh as string, '0.3.0'), false, 'engines.dsh 不该接受 0.3.0');
 });
 
 test('cordis patch 插入了本插件行', async () => {
@@ -228,7 +288,7 @@ const stageOneReviewer = (over: Partial<Reviewer> = {}): Reviewer => ({
 function toolListLlm(picked = '["pwsh"]'): LlmLike {
   return {
     async *stream() {
-      yield { type: 'text-delta', text: `{"tools":${picked}}` };
+      yield { type: 'text-delta', index: 0, text: `{"tools":${picked}}` };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -272,7 +332,7 @@ test('阶段一：比集合不比数量——数量相同但换了工具也要�
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -302,7 +362,7 @@ test('阶段一：首次生成 → 复用 → 新工具出现才重算', async (
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -401,7 +461,7 @@ test('阶段一：模型返回空清单按失败处理', async () => {
   const result = await prepareReviewers({
     llm: {
       async *stream() {
-        yield { type: 'text-delta', text: '{"tools":[]}' };
+        yield { type: 'text-delta', index: 0, text: '{"tools":[]}' };
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
     },
@@ -421,7 +481,7 @@ test('阶段一：提示词型目标的成员纳入只判一次并缓存', async
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      yield { type: 'text-delta', text: '{"tools":["pwsh"],"include":true}' };
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"],"include":true}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -450,7 +510,7 @@ test('阶段一：还没有工具集 → 什么都不做；下一轮工具集出
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      yield { type: 'text-delta', text: '{"tools":["pwsh"]}' };
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -540,7 +600,7 @@ test('阶段一：提示词型目标对主会话也要判一次', async () => {
   const llm: LlmLike = {
     async *stream() {
       calls += 1;
-      yield { type: 'text-delta', text: '{"tools":["pwsh"],"include":false}' };
+      yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"],"include":false}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -756,15 +816,22 @@ test('审查组输入校验与归一化：组名必填、默认不启用', () =>
 test('审查员接口：GET 返回列表，POST 未知 action 报 400', async () => {
   interface Captured {
     handler: ((req: unknown, res: unknown) => Promise<void> | void) | undefined;
+    kind: string | undefined;
+    auth: string | undefined;
   }
-  const captured: Captured = { handler: undefined };
+  const captured: Captured = { handler: undefined, kind: undefined, auth: undefined };
   registerReviewerRoutes({
     register(route) {
       captured.handler = route.handler as Captured['handler'];
+      captured.kind = route.kind;
+      captured.auth = route.auth;
       return undefined;
     },
   });
   assert.equal(typeof captured.handler, 'function');
+  // 真实 WebRoute 的 kind 必填、auth 取 WebAuthPolicy 的合法值。
+  assert.equal(captured.kind, 'exact');
+  assert.equal(captured.auth, 'required');
 
   const respond = async (method: string, body?: string): Promise<{ status: number; json: unknown }> => {
     let status = 0;
@@ -965,8 +1032,8 @@ test('阶段二：一次请求判完，正常返回解析为 deny', async () => 
   const llm: LlmLike = {
     async *stream() {
       requests += 1;
-      yield { type: 'text-delta', text: '{"results":[{"reviewerId":"r1","verdict":"deny",' };
-      yield { type: 'text-delta', text: '"reason":"要删日志"},{"reviewerId":"r2","verdict":"allow","reason":""}]}' };
+      yield { type: 'text-delta', index: 0, text: '{"results":[{"reviewerId":"r1","verdict":"deny",' };
+      yield { type: 'text-delta', index: 0, text: '"reason":"要删日志"},{"reviewerId":"r2","verdict":"allow","reason":""}]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
   };
@@ -987,7 +1054,7 @@ test('阶段二：超时与异常都收敛成状态，不向上抛', async () =>
     async *stream(options) {
       while (!options.signal?.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 5));
-        yield { type: 'text-delta', text: '' };
+        yield { type: 'text-delta', index: 0, text: '' };
       }
     },
   };
@@ -1063,15 +1130,18 @@ test('reasoning effort 选择：优先关闭档，其次最低档，都没有则
 });
 
 test('reasoning effort 解析走适配器元数据', async () => {
+  const asked: string[] = [];
   const llm: LlmLike = {
     async *stream() {
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
-    async resolveModelInfo() {
+    async resolveModelInfo(provider, model) {
+      asked.push(`${provider}/${model}`);
       return { reasoning: { efforts: [{ id: 'low' }, { id: 'off' }] } };
     },
   };
   assert.equal(await resolveReasoningEffort(llm, { provider: 'p', model: 'm' }), 'off');
+  assert.deepEqual(asked, ['p/m'], '元数据要按会话的 provider/model 查');
 });
 
 test('没有可用档位时不指定 reasoningEffort', async () => {
@@ -1079,10 +1149,11 @@ test('没有可用档位时不指定 reasoningEffort', async () => {
   const llm: LlmLike = {
     async *stream(options) {
       received = options;
-      yield { type: 'text-delta', text: '{"results":[{"reviewerId":"r1","verdict":"allow","reason":""}]}' };
+      yield { type: 'text-delta', index: 0, text: '{"results":[{"reviewerId":"r1","verdict":"allow","reason":""}]}' };
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
-    async resolveModelInfo() {
+    async resolveModelInfo(provider, model) {
+      assert.equal(`${provider}/${model}`, 'p/m', '元数据要按会话的 provider/model 查');
       return {};
     },
   };

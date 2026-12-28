@@ -398,14 +398,19 @@ async function resolveIdentity(agent: AgentLike | undefined): Promise<AgentIdent
   return { kind, id, ...(parentSession ? { parentSession } : {}), ...(label ? { label } : {}) };
 }
 
-/** 读子会话日志里的 `subagent/descriptor.label`。 */
+/**
+ * 读子会话日志里的 `subagent/descriptor.label`。
+ * 取最后一条：fork 出来的子会话会继承父级已记录事件（0.4.0-alpha.2 起），
+ * 自己的 descriptor 追加在继承前缀之后，所以尾部那条才是本会话的。
+ */
 async function readSubagentLabel(agent: AgentLike | undefined): Promise<string | undefined> {
   const session = agent?.session;
   if (!session?.readEvents) return undefined;
   try {
     const events = await session.readEvents();
-    for (const event of events) {
-      if (event.type !== 'subagent/descriptor') continue;
+    for (let index = events.length - 1; index >= 0; index -= 1) {
+      const event = events[index];
+      if (!event || event.type !== 'subagent/descriptor') continue;
       const data = event.data as { label?: unknown } | undefined;
       if (typeof data?.label === 'string' && data.label.trim()) return data.label.trim();
     }
