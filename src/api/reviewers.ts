@@ -4,6 +4,8 @@
 // 走 DSH 的 WebServer 注册，默认要求认证（与其它插件的 `/plugins/<id>/...` 一致）。
 
 import { bumpEpoch } from '../state-epoch.ts';
+import type { IncomingMessage, ServerResponse } from 'node:http';
+
 import { parseGroupInput, parseReviewerInput } from '../reviewers/model.ts';
 import type { Group, Reviewer, SessionSelection } from '../reviewers/model.ts';
 import {
@@ -26,31 +28,20 @@ export const REVIEWERS_PATH = '/plugins/dsh-team-aspect/reviewers';
 /** 请求体上限，避免异常请求撑爆内存。 */
 const MAX_BODY_BYTES = 64 * 1024;
 
-interface RequestLike {
-  method?: string;
-  /** 完整请求地址，用来读 `?session=` 这类查询参数。 */
-  url?: string;
-  on(event: 'data', listener: (chunk: { toString(): string }) => void): void;
-  on(event: 'end', listener: () => void): void;
-  on(event: 'error', listener: (error: unknown) => void): void;
-}
+/** 命名的 HTTP 路由请求：请求行必然带方法与路径，这里按实际值声明。 */
+type RouteRequest = IncomingMessage & { url: string; method: string };
 
-interface ResponseLike {
-  writeHead(status: number, headers: Record<string, string>): void;
-  end(body?: string): void;
-}
-
-/** WebServer 的最小形状。 */
+/** WebServer 的注册面（0.3.0-rc.4：`register` 返回移除该路由的函数）。 */
 export interface WebServerLike {
   register(route: {
     kind: 'exact';
     path: string;
-    handler: (req: RequestLike, res: ResponseLike, peer?: unknown) => Promise<void> | void;
+    handler: (req: RouteRequest, res: ServerResponse) => Promise<void> | void;
     auth?: 'required' | 'optional';
-  }): unknown;
+  }): () => void;
 }
 
-function send(res: ResponseLike, status: number, payload: unknown): void {
+function send(res: ServerResponse, status: number, payload: unknown): void {
   res.writeHead(status, {
     'content-type': 'application/json; charset=utf-8',
     'cache-control': 'no-store',
@@ -69,7 +60,7 @@ function sessionOf(url: string | undefined): string {
 
 /** 统一回全量状态：任何一次写操作后 UI 都能直接刷新两份列表。 */
 async function sendState(
-  res: ResponseLike,
+  res: ServerResponse,
   next: { reviewers?: Reviewer[]; groups?: Group[] } = {},
 ): Promise<void> {
   send(res, 200, {
@@ -78,7 +69,7 @@ async function sendState(
   });
 }
 
-function readBody(req: RequestLike): Promise<unknown> {
+function readBody(req: IncomingMessage): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const chunks: string[] = [];
     let size = 0;
@@ -107,30 +98,17 @@ function readBody(req: RequestLike): Promise<unknown> {
 }
 
 /**
- * 把 WebServer 的注册返回值收敛成释放函数。
- * 不同版本可能返回函数、带 dispose 的对象，或什么都不返回。
- */
-export function toDisposer(value: unknown): () => void {
-  if (typeof value === 'function') return value as () => void;
-  const record = value && typeof value === 'object' ? (value as { dispose?: unknown }) : undefined;
-  if (record && typeof record.dispose === 'function') {
-    return () => (record.dispose as () => void)();
-  }
-  return () => {};
-}
-
-/**
  * 注册审查员接口，返回释放函数。
  * 调用方必须把返回值挂到插件生命周期上，否则重新装载会撞
  * `duplicate exact route`。
  */
 export function registerReviewerRoutes(server: WebServerLike): () => void {
-  return toDisposer(server.register({
+  return server.register({
     kind: 'exact',
     path: REVIEWERS_PATH,
     auth: 'required',
     handler: async (req, res) => {
-      const method = (req.method ?? 'GET').toUpperCase();
+      const method = req.method.toUpperCase();
 
       if (method === 'GET') {
         const sessionId = sessionOf(req.url);
@@ -255,5 +233,5 @@ export function registerReviewerRoutes(server: WebServerLike): () => void {
 
       send(res, 400, { error: `未知 action: ${action || '(空)'}` });
     },
-  }));
+  });
 }

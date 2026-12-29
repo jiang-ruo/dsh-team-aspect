@@ -36,8 +36,8 @@ export interface LlmLike {
     system?: string;
     signal?: AbortSignal;
   }): AsyncIterable<{ type: string; text?: string; reason?: { kind?: string } }>;
-  /** 查询某路由的可用档位（缺少此方法时按"不指定"处理）。 */
-  resolveModelInfo?(
+  /** 查询某路由的可用档位（DSH 的 LlmRuntime.resolveModelInfo）。 */
+  resolveModelInfo(
     provider: string,
     model: string,
     signal?: AbortSignal,
@@ -78,7 +78,6 @@ export async function resolveReasoningEffort(
   route: Route,
   options: { signal?: AbortSignal } = {},
 ): Promise<string | undefined> {
-  if (typeof llm.resolveModelInfo !== 'function') return undefined;
   try {
     const info = options.signal
       ? await llm.resolveModelInfo(route.provider, route.model, options.signal)

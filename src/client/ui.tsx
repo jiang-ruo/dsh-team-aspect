@@ -227,7 +227,7 @@ export function ReviewerForm({
 
           <Field label="判定条件" hint="必填：什么情况算违反">
             <textarea
-              className="dta-textarea"
+              className="dta-textarea dta-textarea-lg"
               value={draft.criteria}
               onChange={(event: { target: { value: string } }) => onChange({ criteria: event.target.value })}
             />

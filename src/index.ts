@@ -126,7 +126,7 @@ export function apply(ctx: HostContext): void {
     // 本轮材料进内存缓冲（不读日志）：用户这一轮说了什么。
     try {
       const agent = payload.agent as AgentLike | undefined;
-      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+      const sessionId = agent?.session.header.id ?? '';
       if (sessionId) {
         noteAgent(sessionId, agent as object);
         const userTexts = (payload.messages ?? [])
@@ -147,7 +147,7 @@ export function apply(ctx: HostContext): void {
     'tools/pre-execute',
     async (exec: ToolCall, next: () => Promise<PreToolDecision>) => {
       const agent = exec.agent as AgentLike | undefined;
-      const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
+      const sessionId = agent?.session.header.id ?? '';
       const agentId = typeof agent?.id === 'string' ? agent.id : String(agent?.id ?? '');
       const stash = readStash(agent as object | undefined);
 
@@ -387,10 +387,10 @@ function deadReason(names: readonly string[]): string {
 
 /** 解析发起调用的 agent 身份（子 agent 才读一次显示名）。 */
 async function resolveIdentity(agent: AgentLike | undefined): Promise<AgentIdentity> {
-  const header = agent?.session?.header;
+  const header = agent?.session.header;
   const kind = header?.origin === 'subagent' ? 'subagent' : 'root';
-  const id = typeof agent?.id === 'string' ? agent.id : String(agent?.id ?? '');
-  const parentSession = typeof header?.parentSession === 'string' ? header.parentSession : undefined;
+  const id = agent?.id ?? '';
+  const parentSession = header?.parentSession;
 
   if (kind !== 'subagent') return { kind, id, ...(parentSession ? { parentSession } : {}) };
 
@@ -404,8 +404,8 @@ async function resolveIdentity(agent: AgentLike | undefined): Promise<AgentIdent
  * 自己的 descriptor 追加在继承前缀之后，所以尾部那条才是本会话的。
  */
 async function readSubagentLabel(agent: AgentLike | undefined): Promise<string | undefined> {
-  const session = agent?.session;
-  if (!session?.readEvents) return undefined;
+  if (!agent) return undefined;
+  const session = agent.session;
   try {
     const events = await session.readEvents();
     for (let index = events.length - 1; index >= 0; index -= 1) {
@@ -422,16 +422,12 @@ async function readSubagentLabel(agent: AgentLike | undefined): Promise<string |
 
 /** 从会话请求头取当前路由（判定器必须跟随会话路由）。 */
 function resolveRoute(agent: AgentLike | undefined): Route | undefined {
-  const config = agent?.session?.requestHeader?.()?.config;
-  const provider = typeof config?.provider === 'string' ? config.provider : '';
-  const model = typeof config?.model === 'string' ? config.model : '';
-  if (provider && model) return { provider, model };
+  const config = agent?.session.requestHeader()?.config;
+  if (config?.provider && config.model) return { provider: config.provider, model: config.model };
 
   // 新会话第一个请求之前没有请求头：用旁听记下的路由兜底。
-  const sessionId = typeof agent?.session?.header?.id === 'string' ? agent.session.header.id : '';
-  const remembered = sessionId ? knownRoute(sessionId) : undefined;
-  
-  return remembered;
+  const sessionId = agent?.session.header.id;
+  return sessionId ? knownRoute(sessionId) : undefined;
 }
 
 function toSubject(reviewer: Reviewer): ReviewSubject {

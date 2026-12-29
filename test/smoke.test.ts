@@ -51,6 +51,9 @@ import {
 } from '../src/judge/stage-two.ts';
 import { pickReasoningEffort, resolveReasoningEffort } from '../src/judge/llm.ts';
 import type { LlmLike } from '../src/judge/llm.ts';
+
+/** 假模型共用部分：档位查询给空结果，走「不指定 effort」那条分支。 */
+const BASE_LLM: Pick<LlmLike, 'resolveModelInfo'> = { resolveModelInfo: async () => ({}) };
 import { beginCall, callKey, forgetAsk, markDenied, markReviewed, rememberAsk, resetSession } from '../src/judge/pending.ts';
 import type { ReviewerFilter } from '../src/reviewers/model.ts';
 
@@ -176,6 +179,7 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
   apply({
     logger: { info: (message: string) => lines.push(message), warn: () => {} },
     llm: {
+      ...BASE_LLM,
       async *stream() {
         yield { type: 'finish', reason: { kind: 'stop' } };
       },
@@ -183,7 +187,7 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
     webServer: {
       register(route) {
         routes.push(route.path);
-        return undefined;
+        return () => {};
       },
     },
     effect(fn) {
@@ -284,6 +288,7 @@ const stageOneReviewer = (over: Partial<Reviewer> = {}): Reviewer => ({
 /** 只会回答「挑 pwsh」的假模型。 */
 function toolListLlm(picked = '["pwsh"]'): LlmLike {
   return {
+    ...BASE_LLM,
     async *stream() {
       yield { type: 'text-delta', index: 0, text: `{"tools":${picked}}` };
       yield { type: 'finish', reason: { kind: 'stop' } };
@@ -327,6 +332,7 @@ test('阶段一：审查员签名只对实质字段变化敏感，改名不算',
 test('阶段一：比集合不比数量——数量相同但换了工具也要重算', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
@@ -357,6 +363,7 @@ test('阶段一：比集合不比数量——数量相同但换了工具也要�
 test('阶段一：首次生成 → 复用 → 新工具出现才重算', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
@@ -395,6 +402,7 @@ test('阶段一：首次生成 → 复用 → 新工具出现才重算', async (
 test('阶段一：失败后要「再走过十轮」才重试', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       throw new Error('provider down');
@@ -427,6 +435,7 @@ test('阶段一：失败后要「再走过十轮」才重试', async () => {
 test('阶段一：换一次装载（会话下次激活）也重试失败项', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       throw new Error('provider down');
@@ -457,6 +466,7 @@ test('阶段一：换一次装载（会话下次激活）也重试失败项', as
 test('阶段一：模型返回空清单按失败处理', async () => {
   const result = await prepareReviewers({
     llm: {
+      ...BASE_LLM,
       async *stream() {
         yield { type: 'text-delta', index: 0, text: '{"tools":[]}' };
         yield { type: 'finish', reason: { kind: 'stop' } };
@@ -476,6 +486,7 @@ test('阶段一：模型返回空清单按失败处理', async () => {
 test('阶段一：提示词型目标的成员纳入只判一次并缓存', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"],"include":true}' };
@@ -505,6 +516,7 @@ test('阶段一：提示词型目标的成员纳入只判一次并缓存', async
 test('阶段一：还没有工具集 → 什么都不做；下一轮工具集出现即自然重算', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"]}' };
@@ -539,6 +551,7 @@ test('阶段一：还没有工具集 → 什么都不做；下一轮工具集出
 test('阶段一：每个审查员都单独问一次模型，不因缺字段走捷径', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh","read","write"]}' };
@@ -564,6 +577,7 @@ test('阶段一：每个审查员都单独问一次模型，不因缺字段走�
 test('阶段一：成员纳入判不出来 → 不纳入并标记失败，十轮后再试', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       throw new Error('provider down');
@@ -596,6 +610,7 @@ test('阶段一：成员纳入判不出来 → 不纳入并标记失败，十轮
 test('阶段一：提示词型目标对主会话也要判一次', async () => {
   let calls = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       calls += 1;
       yield { type: 'text-delta', index: 0, text: '{"tools":["pwsh"],"include":false}' };
@@ -847,7 +862,7 @@ test('审查员接口：GET 返回列表，POST 未知 action 报 400', async ()
       captured.handler = route.handler as Captured['handler'];
       captured.kind = route.kind;
       captured.auth = route.auth;
-      return undefined;
+      return () => {};
     },
   });
   assert.equal(typeof captured.handler, 'function');
@@ -1052,6 +1067,7 @@ test('阶段二：拦截文案先声明授权，再按编号列理由；ask 追�
 test('阶段二：一次请求判完，正常返回解析为 deny', async () => {
   let requests = 0;
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       requests += 1;
       yield { type: 'text-delta', index: 0, text: '{"results":[{"reviewerId":"r1","verdict":"deny",' };
@@ -1073,6 +1089,7 @@ test('阶段二：一次请求判完，正常返回解析为 deny', async () => 
 
 test('阶段二：超时与异常都收敛成状态，不向上抛', async () => {
   const slow: LlmLike = {
+    ...BASE_LLM,
     async *stream(options) {
       while (!options.signal?.aborted) {
         await new Promise((resolve) => setTimeout(resolve, 5));
@@ -1090,6 +1107,7 @@ test('阶段二：超时与异常都收敛成状态，不向上抛', async () =>
   assert.equal(timeout.status, 'timeout');
 
   const broken: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       throw new Error('provider down');
     },
@@ -1154,6 +1172,7 @@ test('reasoning effort 选择：优先关闭档，其次最低档，都没有则
 test('reasoning effort 解析走适配器元数据', async () => {
   const asked: string[] = [];
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream() {
       yield { type: 'finish', reason: { kind: 'stop' } };
     },
@@ -1169,6 +1188,7 @@ test('reasoning effort 解析走适配器元数据', async () => {
 test('没有可用档位时不指定 reasoningEffort', async () => {
   let received: { reasoningEffort?: string } = {};
   const llm: LlmLike = {
+    ...BASE_LLM,
     async *stream(options) {
       received = options;
       yield { type: 'text-delta', index: 0, text: '{"results":[{"reviewerId":"r1","verdict":"allow","reason":""}]}' };
