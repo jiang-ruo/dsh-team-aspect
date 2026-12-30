@@ -11,6 +11,7 @@
 import { PANEL_ID } from './constants.ts';
 import { SessionReviewerChip } from './composer.tsx';
 import { ManagementPage, SidebarIcon } from './page.tsx';
+import { SessionRecordsView } from './records.tsx';
 import { installPortal, installReact } from './runtime.ts';
 import { STYLES } from './styles.ts';
 import type { ClientContext } from './types.ts';
@@ -64,6 +65,18 @@ window.__ModuleLoader__.load({
           });
           return () => off?.();
         }, 'dsh-team-aspect: composer chip');
+
+        // 会话上方的「审查」标签页（同 jmemory 的做法）：本会话的审查记录。
+        ctx.effect(() => {
+          let off: (() => void) | undefined;
+          ctx.slots.inject('conversation.view', () => {
+            off = ctx.slots.register(
+              { name: 'conversation.view', id: `${PANEL_ID}:records`, order: 100, label: '审查' },
+              SessionRecordsView,
+            );
+          });
+          return () => off?.();
+        }, 'dsh-team-aspect: conversation records');
       },
     };
   },

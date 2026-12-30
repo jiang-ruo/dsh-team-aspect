@@ -54,6 +54,8 @@ export interface ReviewCallResult {
   status: 'ok' | 'timeout' | 'error' | 'parse-error';
   results?: ReviewResult[];
   raw: string;
+  /** 这次判定实际发给模型的提示词（审计记录要原样留档）。 */
+  prompt?: { system: string; user: string };
   elapsedMs: number;
   error?: string;
   reasoningEffort?: string;
@@ -241,6 +243,7 @@ export async function runReview(options: {
     return {
       status: completed.status,
       raw: completed.raw,
+      prompt,
       elapsedMs: completed.elapsedMs,
       ...(completed.error ? { error: completed.error } : {}),
     };
@@ -251,6 +254,7 @@ export async function runReview(options: {
     return {
       status: 'parse-error',
       raw: completed.raw,
+      prompt,
       elapsedMs: completed.elapsedMs,
       error: '输出不是合规 JSON',
       ...(completed.reasoningEffort ? { reasoningEffort: completed.reasoningEffort } : {}),
@@ -261,6 +265,7 @@ export async function runReview(options: {
     status: 'ok',
     results,
     raw: completed.raw,
+    prompt,
     elapsedMs: completed.elapsedMs,
     ...(completed.reasoningEffort ? { reasoningEffort: completed.reasoningEffort } : {}),
   };

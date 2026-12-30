@@ -9,3 +9,6 @@ export const PANEL_ID = 'dsh-team-aspect';
 
 /** 审查员接口路径。 */
 export const API = '/plugins/dsh-team-aspect/reviewers';
+
+/** 审查记录接口路径。 */
+export const RECORDS_API = '/plugins/dsh-team-aspect/records';

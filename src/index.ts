@@ -10,9 +10,17 @@
 
 import { randomUUID } from 'node:crypto';
 
+import { registerRecordsRoute } from './api/records.ts';
 import { registerReviewerRoutes } from './api/reviewers.ts';
 import type { WebServerLike } from './api/reviewers.ts';
-import { appendJudgeRecord, appendStageOneRecord, toJudgeRecord } from './audit/judge-log.ts';
+import {
+  appendJudgeRecord,
+  appendStageOneRecord,
+  appendToolCallRecord,
+  toJudgeRecord,
+  toToolCallRecord,
+} from './audit/judge-log.ts';
+import type { SessionMeta, ToolCallStage } from './audit/judge-log.ts';
 import { LOG_PREFIX, PLUGIN_NAME } from './constants.ts';
 import { knownRoute, noteRoute } from './context/route.ts';
 import { knownTools, noteTools } from './context/tools-memory.ts';
@@ -111,12 +119,20 @@ export function apply(ctx: HostContext): void {
   // 浏览器端读写配置。挂在 effect 上，插件卸载/重载时自动撤掉路由，
   // 否则重新装载会撞 `webserver: duplicate exact route`。
   ctx.effect(() => {
+    const offs: (() => void)[] = [];
     try {
-      return registerReviewerRoutes(ctx.webServer);
+      offs.push(registerReviewerRoutes(ctx.webServer));
     } catch (error) {
       ctx.logger.warn(`${LOG_PREFIX} reviewer routes not registered: ${String(error)}`);
-      return () => {};
     }
+    try {
+      offs.push(registerRecordsRoute(ctx.webServer));
+    } catch (error) {
+      ctx.logger.warn(`${LOG_PREFIX} records route not registered: ${String(error)}`);
+    }
+    return () => {
+      for (const off of offs) off();
+    };
   }, 'dsh-team-aspect: reviewer routes');
 
   // 暂存本轮用户输入：pre-step 早于 user/message 落盘，闸门里读日志会读不到。
@@ -162,10 +178,39 @@ export function apply(ctx: HostContext): void {
       const begin = sessionId ? beginCall(sessionId, key) : { adjacent: false, dead: false };
 
       let decision: PreToolDecision | undefined;
+      // 闸门停在哪一步：用于解释「这次调用为什么没被审查」。
+      const trace: GateTrace = { stage: 'error', reviewed: false, reviewers: [] };
       try {
-        decision = await gate(ctx, exec, agent, sessionId, key, begin, stash?.turn, bootId);
+        decision = await gate(ctx, exec, agent, sessionId, key, begin, stash?.turn, bootId, trace);
       } catch (error) {
+        trace.stage = 'error';
         ctx.logger.warn(`${LOG_PREFIX} gate failed: ${String(error)}`);
+      }
+
+      // 兜底记录：不论有没有命中审查员、有没有真的跑判定，每次调用都写一条。
+      if (sessionId) {
+        try {
+          const session = sessionMetaOf(agent);
+          await appendToolCallRecord(
+            sessionId,
+            toToolCallRecord({
+              sessionId,
+              ...(session ? { session } : {}),
+              agentId,
+              agentKind: agentKindOf(agent?.session.header.origin),
+              ...(stash?.turn !== undefined ? { turn: stash.turn } : {}),
+              ...(stash?.step !== undefined ? { step: stash.step } : {}),
+              ...(exec.callId ? { callId: exec.callId } : {}),
+              call: { name: exec.name, arguments: argumentsText(exec.arguments) },
+              reviewed: trace.reviewed,
+              reviewers: trace.reviewers,
+              stage: trace.stage,
+              decision: decision ? 'deny' : 'allow',
+            }),
+          );
+        } catch (error) {
+          ctx.logger.warn(`${LOG_PREFIX} tool-call log write failed: ${String(error)}`);
+        }
       }
 
       return decision ?? next();
@@ -217,6 +262,15 @@ export function apply(ctx: HostContext): void {
   ctx.logger.info(`${LOG_PREFIX} host applied (two-stage review)`);
 }
 
+/** 闸门执行轨迹：写兜底记录时用来说明这次调用停在哪一步。 */
+interface GateTrace {
+  stage: ToolCallStage;
+  /** 是否真的跑了判定请求。 */
+  reviewed: boolean;
+  /** 参与判定的审查员 id。 */
+  reviewers: string[];
+}
+
 /** 闸门主体：阶段一准备 → 同步筛选 → 阶段二判定。返回 undefined 表示放行。 */
 async function gate(
   ctx: HostContext,
@@ -227,6 +281,7 @@ async function gate(
   begin: { adjacent: boolean; ask?: AskState; dead: boolean },
   turn: number | undefined,
   bootId: string,
+  trace: GateTrace,
 ): Promise<PreToolDecision | undefined> {
   const identity = await resolveIdentity(agent);
   const selection = sessionId ? await readSessionSelection(sessionId) : undefined;
@@ -237,10 +292,14 @@ async function gate(
   const candidates = reviewers.filter((reviewer) =>
     selection ? isSelectedInSession(reviewer, selection, groups) : isReviewerActive(reviewer, groups),
   );
-  if (candidates.length === 0) return undefined;
+  if (candidates.length === 0) {
+    trace.stage = 'no-candidates';
+    return undefined;
+  }
 
   const route = resolveRoute(agent);
   if (!route) {
+    trace.stage = 'no-route';
     ctx.logger.warn(`${LOG_PREFIX} no route; review skipped, allowed`);
     return undefined;
   }
@@ -257,13 +316,23 @@ async function gate(
   const state = sessionId ? await readSessionState(sessionId) : { reviewers: {}, members: {} };
   const views = viewsFromState(state, reviewers);
   const matched: ReviewerMatch[] = activeReviewers(reviewers, exec, identity, groups, selection, views);
-  if (matched.length === 0) return undefined;
+  const matchedIds = matched.map((entry) => entry.reviewer.id);
+  if (matched.length === 0) {
+    trace.stage = 'no-match';
+    return undefined;
+  }
 
   // 同一次调用已被判死：不再调模型、不再给解释机会。
   if (begin.dead) {
+    trace.stage = 'dead';
+    trace.reviewers = matchedIds;
     ctx.logger.warn(`${LOG_PREFIX} denied ${exec.name} (re-review already used)`);
     return { kind: 'deny', reason: deadReason(begin.ask?.names ?? []) };
   }
+
+  trace.stage = 'judged';
+  trace.reviewed = true;
+  trace.reviewers = matchedIds;
 
   const stash = readStash(agent as object | undefined);
   return review(ctx, exec, agent, matched, {
@@ -385,10 +454,20 @@ function deadReason(names: readonly string[]): string {
   );
 }
 
+/**
+ * 会话来源 → 审查身份。
+ * 主会话必须确定判对：DSH 里普通会话不带 origin，只有这种才算主会话。
+ * 其余一律按子会话处理（subagent / side / rewind / 将来新增的类别）——
+ * 子会话宁可判断出错，也不能把非主会话误判成主会话。
+ */
+export function agentKindOf(origin: string | undefined): 'root' | 'subagent' {
+  return origin === undefined ? 'root' : 'subagent';
+}
+
 /** 解析发起调用的 agent 身份（子 agent 才读一次显示名）。 */
 async function resolveIdentity(agent: AgentLike | undefined): Promise<AgentIdentity> {
   const header = agent?.session.header;
-  const kind = header?.origin === 'subagent' ? 'subagent' : 'root';
+  const kind = agentKindOf(header?.origin);
   const id = agent?.id ?? '';
   const parentSession = header?.parentSession;
 
@@ -428,6 +507,22 @@ function resolveRoute(agent: AgentLike | undefined): Route | undefined {
   // 新会话第一个请求之前没有请求头：用旁听记下的路由兜底。
   const sessionId = agent?.session.header.id;
   return sessionId ? knownRoute(sessionId) : undefined;
+}
+
+/** 把会话头的来源字段原样摘出来写进记录（缺失的字段不落盘）。 */
+function sessionMetaOf(agent: AgentLike | undefined): SessionMeta | undefined {
+  const header = agent?.session.header;
+  if (!header?.id) return undefined;
+  return {
+    id: header.id,
+    ...(header.origin ? { origin: header.origin } : {}),
+    ...(header.parentSession ? { parentSession: header.parentSession } : {}),
+    ...(header.delegationDepth !== undefined ? { delegationDepth: header.delegationDepth } : {}),
+    ...(header.agentPreset ? { agentPreset: header.agentPreset } : {}),
+    ...(header.isSeeded !== undefined ? { isSeeded: header.isSeeded } : {}),
+    ...(header.cwd ? { cwd: header.cwd } : {}),
+    ...(header.createdAt !== undefined ? { createdAt: header.createdAt } : {}),
+  };
 }
 
 function toSubject(reviewer: Reviewer): ReviewSubject {
@@ -476,26 +571,28 @@ async function review(
   const merged =
     result.status === 'ok' && result.results ? mergeReview(subjects, result.results) : undefined;
 
-  // 只记拦截事件（deny / ask / timeout / error），放行不记（需求 §6.2）。
-  if (!merged || merged.verdict !== 'allow') {
-    try {
-      const record = toJudgeRecord({
-        sessionId: state.sessionId,
-        agentId: state.identity.id,
-        agentKind: state.identity.kind,
-        ...(state.turn !== undefined ? { turn: state.turn } : {}),
-        ...(state.step !== undefined ? { step: state.step } : {}),
-        mode,
-        subjects,
-        call,
-        route: state.route,
-        result,
-        ...(merged ? { merged } : {}),
-      });
-      await appendJudgeRecord(state.sessionId, record);
-    } catch (error) {
-      ctx.logger.warn(`${LOG_PREFIX} judge log write failed: ${String(error)}`);
-    }
+  // 只要走过判定就记一条：结论是 allow 还是 deny / ask / 失败都记，
+  // 并带上这次发的提示词与模型原始返回。写盘失败只 warn，不影响判定结果。
+  try {
+    const session = sessionMetaOf(agent);
+    const record = toJudgeRecord({
+      sessionId: state.sessionId,
+      ...(session ? { session } : {}),
+      agentId: state.identity.id,
+      agentKind: state.identity.kind,
+      ...(exec.callId ? { callId: exec.callId } : {}),
+      ...(state.turn !== undefined ? { turn: state.turn } : {}),
+      ...(state.step !== undefined ? { step: state.step } : {}),
+      mode,
+      subjects,
+      call,
+      route: state.route,
+      result,
+      ...(merged ? { merged } : {}),
+    });
+    await appendJudgeRecord(state.sessionId, record);
+  } catch (error) {
+    ctx.logger.warn(`${LOG_PREFIX} judge log write failed: ${String(error)}`);
   }
 
   if (!merged) {

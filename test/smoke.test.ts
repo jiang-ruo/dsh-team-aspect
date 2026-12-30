@@ -11,7 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-import { apply, name } from '../src/index.ts';
+import { agentKindOf, apply, name } from '../src/index.ts';
 import {
   activeReviewers,
   describeTargets,
@@ -25,6 +25,7 @@ import {
   withMembers,
 } from '../src/reviewers/model.ts';
 import type { AgentIdentity, Group, Reviewer } from '../src/reviewers/model.ts';
+import { RECORDS_PATH } from '../src/api/records.ts';
 import { registerReviewerRoutes, REVIEWERS_PATH } from '../src/api/reviewers.ts';
 import { isHumanMessage, readStash, stashPreStep, textOfMessage } from '../src/context/store.ts';
 import {
@@ -36,7 +37,7 @@ import {
   noteResult,
   resetTurn,
 } from '../src/context/turn.ts';
-import { judgeLogPath } from '../src/audit/judge-log.ts';
+import { judgeLogPath, toJudgeRecord, toToolCallRecord } from '../src/audit/judge-log.ts';
 import { hasNewTools, parseToolListOutput, reviewerSignature } from '../src/judge/stage-one.ts';
 import type { ToolCatalogEntry } from '../src/judge/stage-one.ts';
 import { prepareReviewers } from '../src/prepare.ts';
@@ -202,7 +203,7 @@ test('apply 注册 pre-step 与 pre-execute，并挂上审查员接口', () => {
   assert.equal(lines.length, 1);
   assert.match(lines[0] ?? '', /host applied/);
   assert.deepEqual(registered, ['agent/pre-step', 'tools/pre-execute', 'llm/stream', 'tools/result']);
-  assert.deepEqual(routes, [REVIEWERS_PATH]);
+  assert.deepEqual(routes, [REVIEWERS_PATH, RECORDS_PATH]);
 });
 
 test('审查员输入校验：名称/目的/判定条件必填', () => {
@@ -231,6 +232,14 @@ test('审查员输入校验：名称/目的/判定条件必填', () => {
   });
   assert.equal(withAll.ok, true);
   if (withAll.ok) assert.deepEqual(withAll.value.targets, [{ kind: 'root' }]);
+});
+
+test('主会话判定：只有没有 origin 才算主会话，其余一律按子会话', () => {
+  assert.equal(agentKindOf(undefined), 'root');
+  assert.equal(agentKindOf('subagent'), 'subagent');
+  assert.equal(agentKindOf('side'), 'subagent', '侧边栏会话不算主会话');
+  assert.equal(agentKindOf('rewind'), 'subagent', '撤回接管的新会话不算主会话');
+  assert.equal(agentKindOf('将来新增的类别'), 'subagent', '未知来源保守归子会话');
 });
 
 test('名字匹配是纯子串，忽略大小写，不做通配或正则', () => {
@@ -922,6 +931,85 @@ test('审计记录与该会话的其它文件同目录', () => {
     judgeLogPath('s 1'),
     path.join(os.homedir(), '.dsh', 'dsh-team-aspect', 'sessions', 's_1', 'records.jsonl'),
   );
+});
+
+test('记录带上会话来源元数据，缺失字段不落盘', () => {
+  const record = toJudgeRecord({
+    sessionId: 's1',
+    session: {
+      id: 's1',
+      origin: 'side',
+      parentSession: 's0',
+      delegationDepth: 1,
+      agentPreset: 'standard',
+      isSeeded: true,
+      cwd: 'E:\\ws',
+      createdAt: 1766000000000,
+    },
+    agentId: 'a1',
+    agentKind: 'subagent',
+    mode: 'first',
+    subjects: [{ id: 'r1', purpose: 'p', criteria: 'c' }],
+    call: { name: 'pwsh', arguments: '{}' },
+    route: { provider: 'p', model: 'm' },
+    result: { status: 'ok', raw: '{"results":[]}', elapsedMs: 5 },
+    now: 0,
+  });
+  assert.deepEqual(record.session, {
+    id: 's1',
+    origin: 'side',
+    parentSession: 's0',
+    delegationDepth: 1,
+    agentPreset: 'standard',
+    isSeeded: true,
+    cwd: 'E:\\ws',
+    createdAt: 1766000000000,
+  });
+
+  // 主会话（无 origin、无委派深度）只留最小字段
+  const plain = toJudgeRecord({
+    sessionId: 's2',
+    session: { id: 's2' },
+    agentId: 'a2',
+    agentKind: 'root',
+    mode: 'first',
+    subjects: [{ id: 'r1', purpose: 'p', criteria: 'c' }],
+    call: { name: 'pwsh', arguments: '{}' },
+    route: { provider: 'p', model: 'm' },
+    result: { status: 'ok', raw: '', elapsedMs: 5 },
+    now: 0,
+  });
+  assert.deepEqual(plain.session, { id: 's2' });
+});
+
+test('每次工具调用都有兜底记录：未命中 / 已审查两种形状', () => {
+  const base = {
+    sessionId: 's1',
+    agentId: 'a1',
+    agentKind: 'root' as const,
+    call: { name: 'pwsh', arguments: '{"command":"ls"}' },
+    now: 0,
+  };
+
+  const skipped = toToolCallRecord({ ...base, reviewed: false, stage: 'no-match', decision: 'allow' });
+  assert.equal(skipped.kind, 'tool-call');
+  assert.equal(skipped.reviewed, false);
+  assert.equal(skipped.stage, 'no-match');
+  assert.equal(skipped.decision, 'allow');
+  assert.equal('reviewers' in skipped, false, '没有参与判定的审查员就不写这个字段');
+
+  const judged = toToolCallRecord({
+    ...base,
+    reviewed: true,
+    reviewers: ['r1', 'r2'],
+    stage: 'judged',
+    decision: 'deny',
+    callId: 'c1',
+  });
+  assert.equal(judged.reviewed, true);
+  assert.deepEqual(judged.reviewers, ['r1', 'r2']);
+  assert.equal(judged.decision, 'deny');
+  assert.equal(judged.callId, 'c1');
 });
 
 test('本轮缓冲：换轮清空，同轮累积；结果能回填', () => {
